@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.8.0] - 2026-12-01
+
 ### Removed
 
 - Removed the explicit Gemini minter binding for the deleted
