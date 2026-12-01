@@ -550,7 +550,7 @@ struct GeminiRevokeArgs {
 
 #[derive(Args)]
 #[command(
-    long_about = "Rotation is advisory only and NOT platform-enforced: Gemini API keys stay valid until deleted or rotated."
+    long_about = "Rotation is advisory only and NOT platform-enforced: Gemini API keys stay valid until deleted or rotated. Google keeps revoked keys soft-deleted (~30 days, invisible here); validate flags them deleted instead of valid."
 )]
 struct GeminiListArgs {
     #[arg(
@@ -565,7 +565,7 @@ struct GeminiListArgs {
 
 #[derive(Args)]
 #[command(
-    long_about = "Rotation is advisory only and NOT platform-enforced: Gemini API keys stay valid until deleted or rotated."
+    long_about = "Rotation is advisory only and NOT platform-enforced: Gemini API keys stay valid until deleted or rotated. Soft-deleted (revoked, not yet purged) keys report valid=false with deleted=true."
 )]
 struct GeminiValidateArgs {
     #[arg(long, help = "Gemini API key name or resource to check")]
@@ -1860,10 +1860,14 @@ impl Client {
             return print_json(&response);
         }
         println!(
-            "valid={} key_name={}",
+            "valid={} deleted={} key_name={}",
             response["valid"].as_bool().unwrap_or(false),
+            response["deleted"].as_bool().unwrap_or(false),
             response["key_name"].as_str().unwrap_or_default(),
         );
+        if let Some(reason) = response.get("reason").and_then(|v| v.as_str()) {
+            eprintln!("# {reason}");
+        }
         eprintln!(
             "# rotation: {}",
             response["rotation"]["rotation_note"]

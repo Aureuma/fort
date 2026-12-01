@@ -33,6 +33,26 @@ pub struct IssuedKey {
 pub struct KeySummary {
     pub name: String,
     pub display_name: String,
+    /// True when Google reports the key as soft-deleted: the GET returns the
+    /// key WITH a deleteTime marker (and usually state DELETED) instead of 404
+    /// until the ~30-day purge. Such keys are revoked and must not validate.
+    pub deleted: bool,
+}
+
+/// True when an API Keys v2 key payload carries soft-delete markers: a
+/// non-empty deleteTime, or a state of DELETED (case-insensitive).
+pub fn is_deleted_key(payload: &serde_json::Value) -> bool {
+    if payload
+        .get("deleteTime")
+        .and_then(|value| value.as_str())
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return true;
+    }
+    payload
+        .get("state")
+        .and_then(|value| value.as_str())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("DELETED"))
 }
 
 /// Rejects `ttl_seconds` for Gemini keys: they do not expire, so a TTL is
@@ -330,7 +350,11 @@ pub fn get_key(
         .and_then(|name| name.as_str())
         .unwrap_or_default()
         .to_string();
-    Ok(KeySummary { name, display_name })
+    Ok(KeySummary {
+        name,
+        display_name,
+        deleted: is_deleted_key(&payload),
+    })
 }
 
 /// Blocking call: GET /v2/projects/{project}/locations/global/keys (all pages).
@@ -364,6 +388,7 @@ pub fn list_keys(
                 if name.is_empty() {
                     continue;
                 }
+                let deleted = is_deleted_key(item);
                 keys.push(KeySummary {
                     name,
                     display_name: item
@@ -371,6 +396,7 @@ pub fn list_keys(
                         .and_then(|name| name.as_str())
                         .unwrap_or_default()
                         .to_string(),
+                    deleted,
                 });
             }
         }
@@ -627,6 +653,48 @@ mod tests {
             get_key(&base, "sa-token", "projects/p/locations/global/keys/k1").expect("get");
         assert_eq!(summary.display_name, "fort-test");
         delete_key(&base, "sa-token", "projects/p/locations/global/keys/k1").expect("delete");
+    }
+
+    #[test]
+    fn get_key_reports_soft_deleted_keys() {
+        // Google returns a soft-deleted key WITH a deleteTime instead of 404
+        // until the ~30-day purge; Fort must surface that as deleted.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gemini deleted");
+        let base = format!("http://{}", listener.local_addr().expect("mock addr"));
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept mock gemini deleted");
+            let mut raw = vec![0u8; 8192];
+            let Ok(read) = stream.read(&mut raw) else {
+                return;
+            };
+            let _ = String::from_utf8_lossy(&raw[..read]).to_string();
+            let body = r#"{"name":"projects/p/locations/global/keys/k9","displayName":"revoked","deleteTime":"2026-11-25T01:00:00Z","state":"DELETED"}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(format!("{head}{body}").as_bytes());
+        });
+        let summary =
+            get_key(&base, "sa-token", "projects/p/locations/global/keys/k9").expect("get deleted");
+        assert!(summary.deleted, "soft-deleted key must be reported deleted");
+    }
+
+    #[test]
+    fn deleted_markers_cover_time_and_state() {
+        assert!(!is_deleted_key(&serde_json::json!({"name": "k1"})));
+        assert!(!is_deleted_key(
+            &serde_json::json!({"name": "k1", "state": "ACTIVE"})
+        ));
+        assert!(is_deleted_key(
+            &serde_json::json!({"name": "k1", "deleteTime": "2026-11-25T01:00:00Z"})
+        ));
+        assert!(is_deleted_key(
+            &serde_json::json!({"name": "k1", "state": "deleted"})
+        ));
+        assert!(!is_deleted_key(
+            &serde_json::json!({"name": "k1", "deleteTime": "   "})
+        ));
     }
 
     #[test]
