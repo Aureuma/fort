@@ -248,6 +248,35 @@ struct KeysAuditCommand {
 enum KeysAuditProvider {
     #[command(about = "Match live Cloudflare account tokens against Fort-held access key IDs")]
     R2(R2AuditArgs),
+    #[command(about = "Match live Gemini API keys against Fort-held key names or ids")]
+    Gemini(GeminiAuditArgs),
+}
+
+#[derive(Args)]
+struct GeminiAuditArgs {
+    #[arg(
+        long,
+        default_value = "",
+        help = "GCP project (default: issuer default)"
+    )]
+    project: String,
+    #[arg(long = "check", action = clap::ArgAction::Append, help = "Repeatable Fort key to compare, as repo/env/key")]
+    checks: Vec<String>,
+}
+
+fn gemini_audit_matches(live_name: &str, live_display: &str, value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    let name = live_name.trim();
+    if value == name {
+        return true;
+    }
+    if value == name.rsplit("/").next().unwrap_or("") {
+        return true;
+    }
+    !live_display.trim().is_empty() && value == live_display.trim()
 }
 
 #[derive(Args)]
@@ -1621,6 +1650,7 @@ impl Client {
             },
             KeysSubcommand::Audit(command) => match command.command {
                 KeysAuditProvider::R2(args) => self.cmd_keys_audit_r2(args),
+                KeysAuditProvider::Gemini(args) => self.cmd_keys_audit_gemini(args),
             },
         }
     }
@@ -2243,6 +2273,100 @@ impl Client {
                 row["id"].as_str().unwrap_or_default(),
                 row["name"].as_str().unwrap_or_default(),
                 row["status"].as_str().unwrap_or_default(),
+                if matched.is_empty() {
+                    "UNMATCHED".to_string()
+                } else {
+                    matched
+                },
+            );
+        }
+        for orphan in &orphans {
+            println!("ORPHAN_CHECK\t{orphan}");
+        }
+        Ok(())
+    }
+
+    fn cmd_keys_audit_gemini(&self, args: GeminiAuditArgs) -> Result<()> {
+        let mut targets = Vec::new();
+        for check in &args.checks {
+            let parts: Vec<&str> = check.split("/").collect();
+            if parts.len() != 3 || parts.iter().any(|part| part.trim().is_empty()) {
+                anyhow::bail!("--check must be repo/env/key");
+            }
+            targets.push((
+                check.clone(),
+                parts[0].to_string(),
+                parts[1].to_string(),
+                parts[2].to_string(),
+            ));
+        }
+        // Server-side list: the minter bearer never leaves the server, and the
+        // call is audit-logged as gemini_keys_list. No new endpoint on purpose:
+        // diffing needs Fort-held values, which must not be shipped server-side.
+        let (status, response) = self.api_request(
+            Method::POST,
+            "/v1/gemini/keys/list",
+            Some(json!({ "dry_run": false, "project": args.project })),
+            true,
+        )?;
+        ensure_status(status, 200, &response)?;
+        let empty = Vec::new();
+        let live = response["keys"].as_array().unwrap_or(&empty);
+        let mut values = Vec::new();
+        for (label, repo, env, key) in &targets {
+            let value = self.get_secret_value_required(repo, env, key)?;
+            values.push((label.clone(), value.trim().to_string()));
+        }
+        let mut rows = Vec::new();
+        for item in live {
+            let name = item["key_name"].as_str().unwrap_or_default();
+            let display = item["display_name"].as_str().unwrap_or_default();
+            let matched: Vec<String> = values
+                .iter()
+                .filter(|(_, value)| gemini_audit_matches(name, display, value))
+                .map(|(label, _)| label.clone())
+                .collect();
+            rows.push(json!({
+                "key_name": name,
+                "display_name": display,
+                "fort_matches": matched,
+            }));
+        }
+        let orphans: Vec<String> = values
+            .iter()
+            .filter(|(_, value)| {
+                !live.iter().any(|item| {
+                    gemini_audit_matches(
+                        item["key_name"].as_str().unwrap_or_default(),
+                        item["display_name"].as_str().unwrap_or_default(),
+                        value,
+                    )
+                })
+            })
+            .map(|(label, _)| label.clone())
+            .collect();
+        if self.json {
+            return print_json(&json!({
+                "project": response["project"],
+                "keys": rows,
+                "orphan_checks": orphans,
+            }));
+        }
+        for row in &rows {
+            let matched = row["fort_matches"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            println!(
+                "{}\t{}\t{}",
+                row["key_name"].as_str().unwrap_or_default(),
+                row["display_name"].as_str().unwrap_or_default(),
                 if matched.is_empty() {
                     "UNMATCHED".to_string()
                 } else {
@@ -4139,6 +4263,17 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn gemini_audit_matches_names_ids_and_display_names() {
+        let name = "projects/p/locations/global/keys/k1";
+        assert!(gemini_audit_matches(name, "first", name));
+        assert!(gemini_audit_matches(name, "first", "k1"));
+        assert!(gemini_audit_matches(name, "first", "first"));
+        assert!(!gemini_audit_matches(name, "first", "AIzaVALUE"));
+        assert!(!gemini_audit_matches(name, "first", "  "));
+        assert!(!gemini_audit_matches(name, "", "first"));
+    }
+
     fn github_secret_name_is_required() {
         let error = validate_github_secret_name("").expect_err("secret name required");
         assert!(error.to_string().contains("GitHub secret name is required"));
