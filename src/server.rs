@@ -1801,6 +1801,9 @@ async fn handle_gemini_keys_validate(
             })?;
     match checked {
         Ok(summary) => {
+            // A soft-deleted key still GETs fine (deleteTime instead of 404
+            // until the ~30-day purge), so existence alone must not validate.
+            let deleted = summary.deleted;
             add_audit(
                 &state,
                 &actor.agent_id,
@@ -1809,15 +1812,21 @@ async fn handle_gemini_keys_validate(
                 &binding.minter_env,
                 &summary.name,
                 "allow",
-                "",
+                if deleted { "deleted" } else { "" },
             );
-            Ok(Json(json!({
-                "valid": true,
+            let mut body = json!({
+                "valid": !deleted,
+                "deleted": deleted,
                 "key_name": summary.name,
                 "display_name": summary.display_name,
                 "project": project,
                 "rotation": gemini_advisory(&state),
-            })))
+            });
+            if deleted {
+                body["reason"] =
+                    json!("key is soft-deleted (revoked; Google purges it after ~30 days)");
+            }
+            Ok(Json(body))
         }
         Err(error) => {
             add_audit(
