@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use rand::Rng;
+use rand::RngExt;
 use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde_json::json;
