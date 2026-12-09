@@ -10,7 +10,7 @@ repository = "https://github.com/Aureuma/fort"
 anyhow = "1.0.100"
 axum = "0.8.8"
 base64 = "0.22.1"
-blake2 = "0.10.6"
+blake2 = "0.11.0"
 chrono = { version = "0.4.42", features = ["clock", "serde"] }
 clap = { version = "4.6.0", features = ["derive"] }
 crypto_box = "0.9.1"
