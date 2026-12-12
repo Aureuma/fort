@@ -22,7 +22,6 @@ service:
     dockerfile: ../Dockerfile
   networks:
     - viva-shared
-    - si
   volumes:
     - "/var/lib/fort:/var/lib/fort"
     - "/home/ubuntu/Development/safe:/safe"

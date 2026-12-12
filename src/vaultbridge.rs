@@ -539,7 +539,7 @@ mod tests {
         let payload = cipher.strip_prefix(ENCRYPTED_PREFIX).expect("prefix");
         let keys = [private];
         assert_eq!(decrypt_value(&cipher, &keys).expect("current"), "payload");
-        for prefix in ["encrypted:si-vault:", "encrypted:", "encrypted:unknown:"] {
+        for prefix in ["encrypted:legacy:", "encrypted:", "encrypted:unknown:"] {
             assert!(
                 decrypt_value(&format!("{prefix}{payload}"), &keys).is_err(),
                 "prefix {prefix} must be rejected"
@@ -555,7 +555,7 @@ mod tests {
         let keys = [private];
         for bad in [
             "encrypted:vault:!!!not-base64!!!",
-            "encrypted:si-vault:!!!not-base64!!!",
+            "encrypted:legacy:!!!not-base64!!!",
             "encrypted:!!!not-base64!!!",
         ] {
             assert!(
@@ -576,8 +576,8 @@ mod tests {
         assert_eq!(decrypt_value("", &keys).expect("empty"), "");
     }
 
-    /// fort stores an empty plaintext as the bare prefix with no payload; both the
-    /// current and legacy spellings of that form must decrypt back to empty.
+    /// fort stores an empty plaintext as the bare prefix with no payload; that
+    /// form must decrypt back to empty.
     #[test]
     fn empty_payload_forms_decrypt_to_empty() {
         let (public, private) = keypair();
@@ -596,7 +596,7 @@ mod tests {
         let a = encrypt_value("alpha", &public).expect("encrypt");
         let b = encrypt_value("beta", &public).expect("encrypt");
         let b_legacy = format!(
-            "encrypted:si-vault:{}",
+            "encrypted:legacy:{}",
             b.strip_prefix(ENCRYPTED_PREFIX).expect("prefix")
         );
         let keys = [private];

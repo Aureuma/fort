@@ -1,6 +1,6 @@
 // fort-release: dev-only release helper (never shipped in archives or formulae).
 //
-// Mirrors the proven si-release command shape (self/installer/homebrew; no npm
+// Mirrors the proven release command shape (self/installer/homebrew; no npm
 // group: Fort ships via GitHub Releases + Homebrew only). All orchestration is
 // Rust; system tools (cargo, tar, brew) are invoked as subprocesses.
 

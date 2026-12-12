@@ -2,8 +2,8 @@
 
 This document is the single source for Fort release policy and the release
 checklist. It follows Semantic Versioning and keeps a human-focused changelog.
-It is adapted from the SI runbook (`si/docs/RELEASING.md`) for Fort's
-single-crate layout and GitHub + Homebrew-only distribution.
+It is written for Fort's single-crate layout and GitHub + Homebrew-only
+distribution.
 
 ## Versioning Rules
 
