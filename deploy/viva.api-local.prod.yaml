@@ -21,7 +21,6 @@ service:
       container: 8088
   networks:
     - viva-shared
-    - si
   volumes:
     - "/var/lib/fort:/var/lib/fort"
     - "/home/ubuntu/Development/safe:/safe"
