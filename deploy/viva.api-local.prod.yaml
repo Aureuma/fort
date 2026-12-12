@@ -24,6 +24,6 @@ service:
     - si
   volumes:
     - "/var/lib/fort:/var/lib/fort"
-    - "/home/shawn/Development/safe:/safe"
+    - "/home/ubuntu/Development/safe:/safe"
   health:
     kind: container
