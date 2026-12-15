@@ -161,6 +161,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/secrets/batch-get", post(handle_secret_batch_get))
         .route("/v1/secrets/list", post(handle_secret_list))
         .route("/v1/secrets/set", post(handle_secret_set))
+        .route("/v1/secrets/delete", post(handle_secret_delete))
         .route("/v1/r2/temp-credentials", post(handle_r2_temp_credentials))
         .route("/v1/gemini/keys/issue", post(handle_gemini_keys_issue))
         .route("/v1/gemini/keys/list", post(handle_gemini_keys_list))
@@ -171,6 +172,7 @@ fn router(state: AppState) -> Router {
             post(handle_gemini_keys_validate),
         )
         .route("/v1/scopes/ensure", post(handle_scope_ensure))
+        .route("/v1/scopes/list", post(handle_scope_list))
         .route("/v1/run/session/open", post(handle_run_session_open))
         .route(
             "/v1/run/session/materialize",
@@ -2037,6 +2039,66 @@ async fn handle_secret_set(
 }
 
 #[derive(Deserialize)]
+struct SecretDeleteRequest {
+    repo: String,
+    env: String,
+    key: String,
+}
+
+async fn handle_secret_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SecretDeleteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_actor(&headers, &state)?;
+    let repo = request.repo.trim();
+    let env = request.env.trim();
+    let key = request.key.trim();
+    if repo.is_empty() || env.is_empty() || key.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "repo, env, key are required",
+        ));
+    }
+    let (allowed, reason) =
+        state
+            .store
+            .check_permission(&actor.agent_id, repo, env, Operation::Set);
+    if !allowed {
+        add_audit(
+            &state,
+            &actor.agent_id,
+            "secret_delete",
+            repo,
+            env,
+            key,
+            "deny",
+            reason,
+        );
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    state
+        .vault
+        .delete(repo, env, key)
+        .map_err(|error| match error {
+            VaultError::NotFound => ApiError::new(StatusCode::NOT_FOUND, "secret not found"),
+            VaultError::Invalid => ApiError::new(StatusCode::BAD_REQUEST, "invalid secret target"),
+            _ => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "delete failed"),
+        })?;
+    add_audit(
+        &state,
+        &actor.agent_id,
+        "secret_delete",
+        repo,
+        env,
+        key,
+        "allow",
+        "",
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
 struct ScopeEnsureRequest {
     repo: String,
     env: String,
@@ -2083,6 +2145,33 @@ async fn handle_scope_ensure(
     Ok(Json(
         json!({ "repo": repo, "env": env, "created": created }),
     ))
+}
+
+async fn handle_scope_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_admin(&headers, &state)?;
+    let scopes = state.vault.list_scopes().map_err(|error| match error {
+        VaultError::Invalid => ApiError::new(StatusCode::BAD_REQUEST, "invalid secret target"),
+        _ => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "scope list failed"),
+    })?;
+    add_audit(
+        &state,
+        &actor.agent_id,
+        "scope_list",
+        "",
+        "",
+        "",
+        "allow",
+        "",
+    );
+    Ok(Json(json!({
+        "scopes": scopes
+            .iter()
+            .map(|(repo, env)| json!({ "repo": repo, "env": env }))
+            .collect::<Vec<_>>(),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -2434,7 +2523,13 @@ async fn handle_agent_policy_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_admin(&headers, &state)?;
+    let actor = require_actor(&headers, &state)?;
+    if actor.agent_id != id && !is_admin_agent(&state, &actor.agent_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin access required",
+        ));
+    }
     let policy = state
         .store
         .get_policy(&id)
