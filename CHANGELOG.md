@@ -24,6 +24,8 @@ All notable changes to this project will be documented in this file.
 
 - Documented `CF_R2_TOKEN_MANAGER` as the canonical R2 manager token name
   in the README.
+- Extracted the GitHub Actions sealed-box nonce derivation into a helper
+  pinned by a known-answer test ahead of the blake2 0.11 bump.
 
 ## [v1.9.0] - 2026-12-15
 
