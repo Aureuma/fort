@@ -13,6 +13,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `fort delete` to remove one secret key from a scope, gated by the
+  existing `set` operation and recorded as a `secret_delete` audit event.
+
 ### Changed
 
 - Documented `CF_R2_TOKEN_MANAGER` as the canonical R2 manager token name
