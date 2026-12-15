@@ -5525,3 +5525,208 @@ fn raw_post(host_addr: &str, path: &str, token: &str, body: &str) -> (u16, Strin
     let body = text.rsplit("\r\n\r\n").next().unwrap_or("").to_string();
     (status, body)
 }
+#[test]
+fn fort_audit_list_returns_events_for_admin_and_rejects_scoped_agent() {
+    let temp = TempDir::new().expect("tempdir");
+    let state_dir = temp.path().join("state");
+    let safe_root = temp.path().join("safe");
+    let safe_repo = safe_root.join("safe");
+    fs::create_dir_all(&state_dir).expect("mkdir state");
+    fs::create_dir_all(&safe_repo).expect("mkdir safe");
+
+    let state_path = state_dir.join("state.json");
+    let keyring_path = state_dir.join("vault-keyring.json");
+    let signing_key_path = state_dir.join("jwt-signing.key");
+    let config_path = state_dir.join("fortd.toml");
+    let refresh_path = state_dir.join("audit.refresh");
+    let access_path = state_dir.join("audit.access");
+    let admin_token_path = state_dir.join("admin.token");
+
+    let admin_token = seed_state(&state_path, &keyring_path, &signing_key_path);
+    fs::write(&admin_token_path, admin_token.as_bytes()).expect("write admin token");
+    set_0600(&admin_token_path);
+
+    let addr = free_addr();
+    let fortd = std::env::var("CARGO_BIN_EXE_fortd").expect("fortd path");
+    let fort = std::env::var("CARGO_BIN_EXE_fort").expect("fort path");
+    let fort_agent = std::env::var("CARGO_BIN_EXE_fort-agent").expect("fort-agent path");
+    let host = format!("http://{addr}");
+    fs::write(
+        &config_path,
+        format!(
+            "addr = \"{addr}\"\nstate_path = \"{}\"\njwt_signing_key_file = \"{}\"\nsafe_root = \"{}\"\nvault_keyring_file = \"{}\"\ntoken_ttl = \"15m\"\nrefresh_session_ttl = \"30d\"\nrun_ttl = \"60s\"\nsecret_ttl = \"120s\"\n",
+            state_path.display(),
+            signing_key_path.display(),
+            safe_root.display(),
+            keyring_path.display(),
+        ),
+    )
+    .expect("write fortd config");
+
+    let mut child = Command::new(&fortd)
+        .args(["--config-file", config_path.to_str().expect("config path")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn fortd");
+    wait_for(Duration::from_secs(10), || {
+        Command::new(&fort)
+            .args([
+                "--host",
+                &host,
+                "--token-file",
+                admin_token_path.to_str().expect("admin token path"),
+                "doctor",
+            ])
+            .status()
+            .ok()
+            .is_some_and(|status| status.success())
+    });
+
+    run_ok(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "agent",
+            "create",
+            "--id",
+            "e2e-audit-agent",
+            "--type",
+            "workload",
+        ],
+    );
+    run_ok(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "agent",
+            "policy",
+            "set",
+            "--id",
+            "e2e-audit-agent",
+            "--bind",
+            "safe:dev:get,list",
+        ],
+    );
+    run_ok(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "auth",
+            "session",
+            "open",
+            "--agent",
+            "e2e-audit-agent",
+            "--access-ttl",
+            "3m",
+            "--refresh-ttl",
+            "30m",
+            "--refresh-token-out",
+            refresh_path.to_str().unwrap(),
+        ],
+    );
+    set_0600(&refresh_path);
+    run_ok(
+        &fort_agent,
+        &[
+            "--once",
+            "--host",
+            &host,
+            "--refresh-token-file",
+            refresh_path.to_str().unwrap(),
+            "--token-path",
+            access_path.to_str().unwrap(),
+        ],
+    );
+    set_0600(&access_path);
+
+    let listed = run_capture(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "audit",
+            "list",
+            "--since",
+            "1h",
+        ],
+    );
+    assert!(
+        listed.contains("auth_session_refresh"),
+        "audit list missing refresh event: {listed}"
+    );
+    assert!(
+        listed.contains("e2e-audit-agent"),
+        "audit list missing agent id: {listed}"
+    );
+
+    let audit_dir = state_dir.join("audit");
+    let mut file_contents = String::new();
+    let mut jsonl_files = 0usize;
+    for entry in fs::read_dir(&audit_dir).expect("read audit dir") {
+        let entry = entry.expect("audit entry");
+        if entry.file_name().to_string_lossy().ends_with(".jsonl") {
+            jsonl_files += 1;
+            file_contents.push_str(&fs::read_to_string(entry.path()).expect("read audit file"));
+        }
+    }
+    assert!(jsonl_files >= 1, "expected a daily audit jsonl file");
+    assert!(
+        file_contents.contains("auth_session_refresh"),
+        "audit file missing refresh event: {file_contents}"
+    );
+
+    let scoped = Command::new(&fort)
+        .args([
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "audit",
+            "list",
+            "--since",
+            "1h",
+        ])
+        .output()
+        .expect("run scoped audit list");
+    assert!(!scoped.status.success(), "scoped agent must be rejected");
+    let scoped_stderr = String::from_utf8_lossy(&scoped.stderr);
+    assert!(
+        scoped_stderr.contains("admin access required"),
+        "scoped rejection missing admin message: {scoped_stderr}"
+    );
+
+    let bogus = Command::new(&fort)
+        .args([
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "audit",
+            "list",
+            "--since",
+            "bogus",
+        ])
+        .output()
+        .expect("run bogus audit list");
+    assert!(!bogus.status.success(), "bogus --since must fail");
+    let bogus_stderr = String::from_utf8_lossy(&bogus.stderr);
+    assert!(
+        bogus_stderr.contains("invalid --since"),
+        "bogus --since missing parse error: {bogus_stderr}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

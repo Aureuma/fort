@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::RwLock;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -73,6 +74,30 @@ fn prune_state(state: &mut PersistentState, now: DateTime<Utc>) {
     state
         .refresh_sessions
         .retain(|_, session| session.refresh_expires_at > now);
+}
+
+/// Deletes daily audit files older than the retention window (90 days,
+/// counted back from `today`). Best effort: unreadable entries are skipped.
+fn prune_audit_files(dir: &Path, today: NaiveDate) {
+    const RETENTION_DAYS: i64 = 90;
+    let cutoff = today - Duration::days(RETENTION_DAYS);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(stem) = name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        let Ok(date) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") else {
+            continue;
+        };
+        if date < cutoff {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 impl Store {
@@ -862,13 +887,54 @@ impl Store {
         if event.created_at.timestamp() == 0 {
             event.created_at = Utc::now();
         }
-        state.audit.push(event);
+        state.audit.push(event.clone());
         if state.audit.len() > 5000 {
             let drain = state.audit.len() - 5000;
             state.audit.drain(0..drain);
         }
         self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
+        self.append_audit_file(&event)
+            .map_err(|_| StoreError::Invalid)?;
+        Ok(())
+    }
+
+    fn audit_dir(&self) -> Option<PathBuf> {
+        self.path
+            .as_deref()
+            .and_then(|path| path.parent())
+            .map(|parent| parent.join("audit"))
+    }
+
+    fn append_audit_file(&self, event: &AuditEvent) -> Result<()> {
+        let Some(dir) = self.audit_dir() else {
+            return Ok(());
+        };
+        fs::create_dir_all(&dir).with_context(|| format!("mkdir {}", dir.display()))?;
+        let date = event.created_at.date_naive();
+        let path = dir.join(format!("{date}.jsonl"));
+        #[cfg(unix)]
+        let mut options = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = fs::OpenOptions::new();
+            options.mode(0o600);
+            options
+        };
+        #[cfg(not(unix))]
+        let mut options = fs::OpenOptions::new();
+        let mut file = options
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        writeln!(file, "{}", serde_json::to_string(event)?)
+            .with_context(|| format!("append {}", path.display()))?;
+        prune_audit_files(&dir, date);
         Ok(())
     }
 
@@ -881,6 +947,58 @@ impl Store {
             limit
         };
         state.audit.iter().rev().take(actual).cloned().collect()
+    }
+
+    /// Returns every audit event at or after `since`, oldest first: the
+    /// daily JSONL files plus any still-warmed in-memory state events not
+    /// yet in a file (deduplicated by event id).
+    pub fn list_audit_since(&self, since: DateTime<Utc>) -> Vec<AuditEvent> {
+        let _ = self.refresh_from_disk_if_stale();
+        let mut by_id: BTreeMap<String, AuditEvent> = BTreeMap::new();
+        if let Some(dir) = self.audit_dir()
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(stem) = name.strip_suffix(".jsonl") else {
+                    continue;
+                };
+                let Ok(date) = NaiveDate::parse_from_str(stem, "%Y-%m-%d") else {
+                    continue;
+                };
+                if date < since.date_naive() {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(entry.path()) else {
+                    continue;
+                };
+                for line in content.lines() {
+                    if let Ok(event) = serde_json::from_str::<AuditEvent>(line)
+                        && event.created_at >= since
+                    {
+                        by_id.entry(event.id.clone()).or_insert(event);
+                    }
+                }
+            }
+        }
+        let state = self.state.read().expect("store lock poisoned");
+        for event in &state.audit {
+            if event.created_at >= since {
+                by_id
+                    .entry(event.id.clone())
+                    .or_insert_with(|| event.clone());
+            }
+        }
+        drop(state);
+        let mut out: Vec<AuditEvent> = by_id.into_values().collect();
+        out.sort_by(|left, right| {
+            left.created_at
+                .cmp(&right.created_at)
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        out
     }
 }
 
@@ -1114,5 +1232,143 @@ mod tests {
             .get_refresh_session("refresh-revoked")
             .expect("revoked unexpired refresh session kept");
         assert_eq!(kept.revoked_at, Some(now));
+    }
+
+    fn test_audit_event(id: &str, created_at: &str) -> AuditEvent {
+        AuditEvent {
+            id: id.to_string(),
+            agent_id: "agent-alpha".to_string(),
+            action: "secret_get".to_string(),
+            repo: "infra".to_string(),
+            env: "prod".to_string(),
+            key: "TOKEN".to_string(),
+            decision: "allow".to_string(),
+            reason: String::new(),
+            created_at: created_at.parse::<DateTime<Utc>>().expect("timestamp"),
+        }
+    }
+
+    #[test]
+    fn add_audit_appends_to_daily_jsonl_file() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        let store = Store::new(path.to_str().expect("path")).expect("store");
+        let event = test_audit_event("aud-1", "2026-12-15T10:00:00Z");
+
+        store.add_audit(event.clone()).expect("add audit");
+
+        let file = temp.path().join("audit").join("2026-12-15.jsonl");
+        let content = fs::read_to_string(&file).expect("audit file");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let stored: AuditEvent = serde_json::from_str(lines[0]).expect("audit line");
+        assert_eq!(stored, event);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file)
+                .expect("audit file metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn audit_files_rotate_by_day_and_list_since_orders_and_filters() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        let store = Store::new(path.to_str().expect("path")).expect("store");
+
+        store
+            .add_audit(test_audit_event("aud-15", "2026-12-15T01:00:00Z"))
+            .expect("add 15th");
+        store
+            .add_audit(test_audit_event("aud-14", "2026-12-14T23:00:00Z"))
+            .expect("add 14th");
+
+        let dir = temp.path().join("audit");
+        assert!(dir.join("2026-12-14.jsonl").exists());
+        assert!(dir.join("2026-12-15.jsonl").exists());
+
+        let since_14 = "2026-12-14T00:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("since");
+        let ids: Vec<String> = store
+            .list_audit_since(since_14)
+            .into_iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(ids, vec!["aud-14", "aud-15"]);
+
+        let since_15 = "2026-12-15T00:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("since");
+        let ids: Vec<String> = store
+            .list_audit_since(since_15)
+            .into_iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(ids, vec!["aud-15"]);
+    }
+
+    #[test]
+    fn audit_retention_deletes_files_older_than_90_days() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        let dir = temp.path().join("audit");
+        fs::create_dir_all(&dir).expect("mkdir audit");
+        for name in ["2026-09-15.jsonl", "2026-09-16.jsonl", "2026-12-14.jsonl"] {
+            fs::write(dir.join(name), "{}\n").expect("seed audit file");
+        }
+        let store = Store::new(path.to_str().expect("path")).expect("store");
+
+        store
+            .add_audit(test_audit_event("aud-1", "2026-12-15T10:00:00Z"))
+            .expect("add audit");
+
+        assert!(
+            !dir.join("2026-09-15.jsonl").exists(),
+            "91 days old deleted"
+        );
+        assert!(dir.join("2026-09-16.jsonl").exists(), "90 days old kept");
+        assert!(dir.join("2026-12-14.jsonl").exists());
+        assert!(dir.join("2026-12-15.jsonl").exists());
+    }
+
+    #[test]
+    fn list_audit_since_merges_state_only_events() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        fs::write(
+            &path,
+            r#"{"audit":[{"id":"aud-state","agent_id":"agent-alpha","action":"seeded","decision":"allow","created_at":"2026-12-15T09:00:00Z"}]}"#,
+        )
+        .expect("seed state");
+        let store = Store::new(path.to_str().expect("path")).expect("store");
+
+        store
+            .add_audit(test_audit_event("aud-file", "2026-12-15T10:00:00Z"))
+            .expect("add audit");
+
+        let since_midnight = "2026-12-15T00:00:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("since");
+        let ids: Vec<String> = store
+            .list_audit_since(since_midnight)
+            .into_iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(ids, vec!["aud-state", "aud-file"]);
+
+        let since_0930 = "2026-12-15T09:30:00Z"
+            .parse::<DateTime<Utc>>()
+            .expect("since");
+        let ids: Vec<String> = store
+            .list_audit_since(since_0930)
+            .into_iter()
+            .map(|event| event.id)
+            .collect();
+        assert_eq!(ids, vec!["aud-file"]);
     }
 }
