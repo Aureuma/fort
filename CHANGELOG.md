@@ -13,6 +13,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Documented `CF_R2_TOKEN_MANAGER` as the canonical R2 manager token name
+  in the README.
+
 ## [v1.9.0] - 2026-12-15
 
 ### Added
