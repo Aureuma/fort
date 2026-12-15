@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.11.0] - 2026-12-15
+
 ### Added
 
 - Added `fort audit list --since <time>` (admin): lists audit events
@@ -20,6 +22,17 @@ All notable changes to this project will be documented in this file.
   any events still only in `state.json`. Every audit event is now also
   appended to `audit/YYYY-MM-DD.jsonl` beside the state file (0600), so
   history survives the 5,000-event cap in `state.json`.
+
+### Changed
+
+- Corrected the release runbook: a blocked tag push now stops for
+  coordinator approval before any API tag creation, the tap sync check
+  greps the asset URLs, and the Homebrew smoke lane is in the preflight
+  commands.
+- Removed the Dependabot `github-actions` update block (fort has no
+  workflow files); the cargo block is unchanged.
+- Clarified that Vault is the file format and tooling, not a secret
+  store, and documented the registered scopes that have no secret file.
 
 ### Fixed
 
@@ -34,14 +47,6 @@ All notable changes to this project will be documented in this file.
 - Pruned state records on save: token records revoked or expired more
   than 7 days ago, expired run sessions, and expired refresh sessions
   are dropped; active records are unchanged.
-- Corrected the release runbook: a blocked tag push now stops for
-  coordinator approval before any API tag creation, the tap sync check
-  greps the asset URLs, and the Homebrew smoke lane is in the preflight
-  commands.
-- Removed the Dependabot `github-actions` update block (fort has no
-  workflow files); the cargo block is unchanged.
-- Clarified that Vault is the file format and tooling, not a secret
-  store, and documented the registered scopes that have no secret file.
 
 ## [v1.10.0] - 2026-12-15
 
