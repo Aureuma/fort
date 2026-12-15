@@ -1,9 +1,9 @@
 # Fort Guiding Principles
 
 ## Mission
-Fort is the policy/authentication boundary for Vault secret operations.
+Fort is the policy/authentication boundary and the only secret store.
 
-Fort is not a secret database. It must remain a thin API wrapper over Vault-backed `safe` data.
+Fort is not a secret database of its own: it remains a thin API over the encrypted `safe` files. Vault is the dotenv file format and local encryption tooling, not a secret store; secret material is held only as Vault-format ciphertext in `safe`, and every secret read goes through Fort.
 
 ## Core Invariants
 - Fort never persists secret plaintext key/value material.
@@ -38,13 +38,42 @@ Fort is not a secret database. It must remain a thin API wrapper over Vault-back
 ## Non-Goals
 - Fort-owned secret persistence
 - alternate auth backdoors
-- shadow vault formats or private secret stores outside Vault
+- shadow vault formats or private secret stores outside Fort
 
 ## Unified Contract
 
 ### Scope Boundaries
-- Vault owns local `.env` encryption/decryption format and key material lifecycle.
-- Fort owns remote authentication/authorization and policy enforcement.
+- Vault is the file format and tooling: it owns the local `.env`
+  encryption/decryption format and the keyring file. It is not a secret
+  store.
+- Fort owns remote authentication/authorization and policy enforcement,
+  and is the only secret store: secrets live only as Vault-format
+  ciphertext in `safe` and are accessed only through Fort.
+
+#### Registered scopes with no secret file
+
+`fort scope list` registers 46 scopes. The 17 below are registered but
+have no secret file (`fort list` returns 404 `secret scope not found`).
+Each is unbound, kept: the registration stays until the scope is given
+secrets or is explicitly dropped.
+
+- `development/dev` — unbound, kept
+- `luma/dev` — unbound, kept
+- `nova/dev` — unbound, kept
+- `orbit/dev` — unbound, kept
+- `orbit/prod` — unbound, kept
+- `porta/prod` — unbound, kept
+- `python/dev` — unbound, kept
+- `ruby/dev` — unbound, kept
+- `shawn/dev` — unbound, kept
+- `si/dev` — unbound, kept
+- `sociara/dev` — unbound, kept
+- `sociara/prod` — unbound, kept
+- `static/dev` — unbound, kept
+- `sun/prod` — unbound, kept
+- `terrabillion/staging` — unbound, kept
+- `viva_old/dev` — unbound, kept
+- `viva_old/prod` — unbound, kept
 
 ### Secret Data Plane
 - Source of truth for secrets: `safe/<repo>/.env.<env>`.
