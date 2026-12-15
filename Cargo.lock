@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "fort"
-version = "1.8.3"
+version = "1.8.4"
 dependencies = [
  "anyhow",
  "axum",

@@ -123,6 +123,8 @@ CLI host resolution order:
 
 `fort run` performs `open -> materialize -> close` session flow.
 
+The canonical R2 manager token name is `CF_R2_TOKEN_MANAGER`, the default used by `fort keys list` and `fort keys audit r2`.
+
 ### npm Token Rotation
 
 `fort rotate npm` rotates an npm access token stored in Fort-managed Safe material.
