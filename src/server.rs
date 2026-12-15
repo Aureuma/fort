@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -203,6 +203,7 @@ fn router(state: AppState) -> Router {
             "/v1/agents/{id}/policy/check",
             post(handle_agent_policy_check),
         )
+        .route("/v1/audit/list", post(handle_audit_list))
         .with_state(state)
 }
 
@@ -2402,6 +2403,37 @@ struct AgentCreateRequest {
     #[serde(rename = "type")]
     agent_type: Option<AgentType>,
     status: Option<AgentStatus>,
+}
+
+#[derive(Deserialize)]
+struct AuditListRequest {
+    since: String,
+}
+
+async fn handle_audit_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<AuditListRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_admin(&headers, &state)?;
+    let since = request.since.trim().parse::<DateTime<Utc>>().map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "since must be an RFC3339 timestamp",
+        )
+    })?;
+    let events = state.store.list_audit_since(since);
+    add_audit(
+        &state,
+        &actor.agent_id,
+        "audit_list",
+        "",
+        "",
+        "",
+        "allow",
+        "",
+    );
+    Ok(Json(json!({ "since": since, "events": events })))
 }
 
 async fn handle_agent_create(

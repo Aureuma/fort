@@ -13,6 +13,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `fort audit list --since <time>` (admin): lists audit events
+  from the append-only daily JSONL audit files (90-day retention) plus
+  any events still only in `state.json`. Every audit event is now also
+  appended to `audit/YYYY-MM-DD.jsonl` beside the state file (0600), so
+  history survives the 5,000-event cap in `state.json`.
+
 ### Fixed
 
 - Pruned state records on save: token records revoked or expired more
