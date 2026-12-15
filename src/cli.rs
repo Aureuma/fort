@@ -1132,7 +1132,7 @@ struct AgentPolicyCommand {
 
 #[derive(Subcommand)]
 enum AgentPolicySubcommand {
-    #[command(about = "Show an agent policy (admin)")]
+    #[command(about = "Show an agent policy (admin, or the agent itself)")]
     Get(AgentGetArgs),
     #[command(about = "Replace an agent policy with new bindings (admin)")]
     Set(AgentPolicySetArgs),

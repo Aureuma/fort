@@ -2523,7 +2523,13 @@ async fn handle_agent_policy_get(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let _ = require_admin(&headers, &state)?;
+    let actor = require_actor(&headers, &state)?;
+    if actor.agent_id != id && !is_admin_agent(&state, &actor.agent_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "admin access required",
+        ));
+    }
     let policy = state
         .store
         .get_policy(&id)
