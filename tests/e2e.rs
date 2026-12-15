@@ -5389,6 +5389,100 @@ fn scope_list_non_admin_gets_403() {
     let _ = child.wait();
 }
 
+#[test]
+fn policy_get_self_non_admin_reads_own_policy() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+    let access_path = temp.path().join("state/self-agent.access");
+    let refresh_path = temp.path().join("state/self-agent.refresh");
+    let _token = issue_agent_access_token(
+        &fort,
+        &host,
+        &admin_token_path,
+        "self-agent",
+        "safe:dev:get",
+        &access_path,
+        &refresh_path,
+    );
+
+    let policy = run_capture(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "agent",
+            "policy",
+            "get",
+            "--id",
+            "self-agent",
+        ],
+    );
+    assert!(policy.contains("self-agent"), "policy output: {policy}");
+    assert!(policy.contains("safe"), "policy binding missing: {policy}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn policy_get_self_forbidden_for_another_id() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+    let access_path = temp.path().join("state/self-agent.access");
+    let refresh_path = temp.path().join("state/self-agent.refresh");
+    let _token = issue_agent_access_token(
+        &fort,
+        &host,
+        &admin_token_path,
+        "self-agent",
+        "safe:dev:get",
+        &access_path,
+        &refresh_path,
+    );
+    run_ok(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "agent",
+            "create",
+            "--id",
+            "other-agent",
+            "--type",
+            "workload",
+        ],
+    );
+
+    let output = Command::new(&fort)
+        .args([
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "agent",
+            "policy",
+            "get",
+            "--id",
+            "other-agent",
+        ])
+        .output()
+        .expect("run fort");
+    assert!(
+        !output.status.success(),
+        "non-admin must not read another policy: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("status=403"), "expected 403: {stderr}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn free_addr_placeholder() -> String {
     free_addr()
 }
