@@ -321,6 +321,24 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Builds the release archive step. `COPYFILE_DISABLE=1` stops macOS
+/// bsdtar from embedding AppleDouble (`._*`) entries beside the
+/// binaries in darwin archives; GNU tar ignores the variable.
+fn archive_command(archive: &Path, bin_dir: &Path) -> Result<ProcCommand> {
+    let mut cmd = ProcCommand::new("tar");
+    cmd.args([
+        "-czf",
+        archive.to_str().context("archive path")?,
+        "-C",
+        bin_dir.to_str().context("bin dir")?,
+        "fort",
+        "fortd",
+        "fort-agent",
+    ])
+    .env("COPYFILE_DISABLE", "1");
+    Ok(cmd)
+}
+
 fn cmd_assets(args: &AssetsArgs) -> Result<()> {
     let version = resolve_bare_version(args.version.clone());
     let (os, arch) = host_target()?;
@@ -364,19 +382,16 @@ fn cmd_assets(args: &AssetsArgs) -> Result<()> {
     if archive.exists() {
         fs::remove_file(&archive).with_context(|| format!("remove {}", archive.display()))?;
     }
-    run_step(
-        "tar",
-        &[
-            "-czf",
-            archive.to_str().context("archive path")?,
-            "-C",
-            bin_dir.to_str().context("bin dir")?,
-            "fort",
-            "fortd",
-            "fort-agent",
-        ],
-        None,
-    )?;
+    let mut tar = archive_command(&archive, &bin_dir)?;
+    println!(
+        "+ tar -czf {} -C {} fort fortd fort-agent",
+        archive.display(),
+        bin_dir.display()
+    );
+    let status = tar.status().with_context(|| "run tar")?;
+    if !status.success() {
+        bail!("tar exited with {status}");
+    }
     let sha = sha256_file(&archive)?;
     let checksums = args.out_dir.join("checksums.txt");
     fs::write(&checksums, format!("{sha}  {archive_name}\n"))
@@ -801,6 +816,42 @@ mod tests {
         assert!(read_checksums_map(path.to_str().unwrap()).is_err());
         fs::write(&path, "zz  some.tar.gz\n").unwrap();
         assert!(read_checksums_map(path.to_str().unwrap()).is_err());
+    }
+
+    #[test]
+    fn archive_command_disables_copyfile_and_matches_expected_shape() {
+        let cmd = archive_command(Path::new("/tmp/out.tar.gz"), Path::new("/tmp/bins"))
+            .expect("archive command");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-czf",
+                "/tmp/out.tar.gz",
+                "-C",
+                "/tmp/bins",
+                "fort",
+                "fortd",
+                "fort-agent"
+            ]
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.iter()
+                .any(|(key, value)| key == "COPYFILE_DISABLE" && value.as_deref() == Some("1")),
+            "COPYFILE_DISABLE=1 missing: {envs:?}"
+        );
     }
 
     #[test]

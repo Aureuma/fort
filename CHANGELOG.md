@@ -23,6 +23,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Stripped AppleDouble (`._*`) entries from darwin release archives by
+  setting `COPYFILE_DISABLE=1` in the `fort-release self assets` tar
+  step.
 - Fixed `fort keys audit gemini` failing with 502: stored minter access
   tokens expire within the hour, so the Gemini issuer now exchanges
   service-account JSON keys (signed JWT grant) and authorized-user
