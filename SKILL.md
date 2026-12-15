@@ -139,6 +139,7 @@ fort agent list|get|set-status|rotate|remove --id <id>
 fort auth github enroll --agent <id> --pat-file /path/to/0600.pat
 fort auth github list                       # fingerprint prefixes, never PATs
 fort auth github unenroll --agent <id>      # revokes that machine's login
+fort audit list --since 1h                  # audit events (1h, 30m, 7d, or RFC3339)
 ```
 
 Enroll validates the PAT live against GitHub before storing its fingerprint.
