@@ -6,7 +6,7 @@ use std::sync::RwLock;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -55,6 +55,24 @@ pub struct Store {
     path: Option<PathBuf>,
     state: RwLock<PersistentState>,
     disk_revision: RwLock<Option<DiskRevision>>,
+}
+
+/// Drops records that can no longer be presented successfully: token
+/// records revoked or expired more than 7 days ago, expired run sessions,
+/// and expired refresh sessions. Active records are always kept.
+fn prune_state(state: &mut PersistentState, now: DateTime<Utc>) {
+    let token_cutoff = now - Duration::days(7);
+    state.tokens.retain(|_, token| {
+        let revoked_long_ago = token
+            .revoked_at
+            .is_some_and(|revoked_at| revoked_at <= token_cutoff);
+        let expired_long_ago = token.expires_at <= token_cutoff;
+        !revoked_long_ago && !expired_long_ago
+    });
+    state.sessions.retain(|_, session| session.expires_at > now);
+    state
+        .refresh_sessions
+        .retain(|_, session| session.refresh_expires_at > now);
 }
 
 impl Store {
@@ -137,7 +155,8 @@ impl Store {
         Ok(())
     }
 
-    fn persist_locked(&self, state: &PersistentState) -> Result<()> {
+    fn persist_locked(&self, state: &mut PersistentState) -> Result<()> {
+        prune_state(state, Utc::now());
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -188,7 +207,7 @@ impl Store {
             updated_at: now,
         };
         state.agents.insert(id.to_string(), agent.clone());
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(agent)
     }
@@ -249,7 +268,7 @@ impl Store {
         agent.status = status;
         agent.updated_at = now;
         let out = agent.clone();
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(out)
     }
@@ -285,7 +304,7 @@ impl Store {
                 revoked_sessions += 1;
             }
         }
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok((agent_snapshot, revoked_tokens, revoked_sessions))
     }
@@ -307,7 +326,7 @@ impl Store {
         state
             .pat_fingerprints
             .retain(|_, entry| entry.agent_id != id);
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(())
     }
@@ -347,7 +366,7 @@ impl Store {
         state
             .pat_fingerprints
             .insert(fingerprint.to_string(), entry.clone());
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(entry)
     }
@@ -377,7 +396,7 @@ impl Store {
         if removed == 0 {
             return Err(StoreError::NotFound);
         }
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(removed)
     }
@@ -473,7 +492,7 @@ impl Store {
         state
             .policies
             .insert(agent_id.trim().to_string(), policy.clone());
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(policy)
     }
@@ -552,7 +571,7 @@ impl Store {
         }
         let mut state = self.state.write().expect("store lock poisoned");
         state.tokens.insert(record.jti.clone(), record);
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(())
     }
@@ -612,7 +631,7 @@ impl Store {
         }
         token.reason = reason.trim().to_string();
         let out = token.clone();
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(out)
     }
@@ -642,7 +661,7 @@ impl Store {
             revoked += 1;
         }
         if revoked > 0 {
-            self.persist_locked(&state)
+            self.persist_locked(&mut state)
                 .map_err(|_| StoreError::Invalid)?;
         }
         Ok(revoked)
@@ -662,7 +681,7 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         state.refresh_sessions.insert(session.id.clone(), session);
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(())
     }
@@ -716,7 +735,7 @@ impl Store {
         session.refresh_token_hash = next_hash.trim().to_string();
         session.updated_at = now;
         let out = session.clone();
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(out)
     }
@@ -738,7 +757,7 @@ impl Store {
             session.updated_at = now;
         }
         let out = session.clone();
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(out)
     }
@@ -767,7 +786,7 @@ impl Store {
             revoked += 1;
         }
         if revoked > 0 {
-            self.persist_locked(&state)
+            self.persist_locked(&mut state)
                 .map_err(|_| StoreError::Invalid)?;
         }
         Ok(revoked)
@@ -784,7 +803,7 @@ impl Store {
             return Err(StoreError::Conflict);
         }
         state.sessions.insert(session.id.clone(), session);
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(())
     }
@@ -819,7 +838,7 @@ impl Store {
         session.materialized = true;
         session.used_at = Some(now);
         let out = session.clone();
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(out)
     }
@@ -831,7 +850,7 @@ impl Store {
         if state.sessions.remove(id.trim()).is_none() {
             return Err(StoreError::NotFound);
         }
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(())
     }
@@ -848,7 +867,7 @@ impl Store {
             let drain = state.audit.len() - 5000;
             state.audit.drain(0..drain);
         }
-        self.persist_locked(&state)
+        self.persist_locked(&mut state)
             .map_err(|_| StoreError::Invalid)?;
         Ok(())
     }
@@ -939,5 +958,161 @@ mod tests {
         let agents = store_c.list_agents(None, None);
         let ids = agents.into_iter().map(|agent| agent.id).collect::<Vec<_>>();
         assert_eq!(ids, vec!["agent-alpha", "agent-beta", "agent-gamma"]);
+    }
+
+    fn test_token(jti: &str, expires_at: DateTime<Utc>) -> TokenRecord {
+        TokenRecord {
+            jti: jti.to_string(),
+            agent_id: "agent-alpha".to_string(),
+            audience: "fort".to_string(),
+            issued_at: expires_at - Duration::hours(2),
+            expires_at,
+            revoked_at: None,
+            reason: String::new(),
+        }
+    }
+
+    fn test_refresh_session(id: &str, expires_at: DateTime<Utc>) -> RefreshSession {
+        RefreshSession {
+            id: id.to_string(),
+            agent_id: "agent-alpha".to_string(),
+            audience: "fort".to_string(),
+            access_ttl_seconds: 3600,
+            refresh_token_hash: format!("hash-{id}"),
+            previous_token_hash: String::new(),
+            refresh_expires_at: expires_at,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            revoked_at: None,
+        }
+    }
+
+    fn test_run_session(id: &str, expires_at: DateTime<Utc>) -> RunSession {
+        RunSession {
+            id: id.to_string(),
+            agent_id: "agent-alpha".to_string(),
+            repo: "infra".to_string(),
+            env: "prod".to_string(),
+            keys: vec!["KEY".to_string()],
+            mode: "env".to_string(),
+            one_time_token: "token".to_string(),
+            expires_at,
+            used_at: None,
+            created_at: Utc::now(),
+            materialized: false,
+        }
+    }
+
+    #[test]
+    fn prune_on_save_drops_token_revoked_more_than_7_days_ago() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        let store = Store::new(path.to_str().expect("path")).expect("store");
+        let now = Utc::now();
+
+        store
+            .put_token(test_token("jti-old-revoke", now + Duration::hours(1)))
+            .expect("put old-revoke token");
+        store
+            .revoke_token("jti-old-revoke", "test", now - Duration::days(8))
+            .expect("revoke old token");
+        assert!(matches!(
+            store.get_token("jti-old-revoke"),
+            Err(StoreError::NotFound)
+        ));
+
+        store
+            .put_token(test_token("jti-recent-revoke", now + Duration::hours(1)))
+            .expect("put recent-revoke token");
+        store
+            .revoke_token("jti-recent-revoke", "test", now - Duration::days(3))
+            .expect("revoke recent token");
+        let kept = store
+            .get_token("jti-recent-revoke")
+            .expect("recent revoke kept");
+        assert_eq!(kept.revoked_at, Some(now - Duration::days(3)));
+    }
+
+    #[test]
+    fn prune_on_save_drops_token_expired_more_than_7_days_ago() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        let store = Store::new(path.to_str().expect("path")).expect("store");
+        let now = Utc::now();
+
+        store
+            .put_token(test_token("jti-expired-8d", now - Duration::days(8)))
+            .expect("put expired-8d token");
+        assert!(matches!(
+            store.get_token("jti-expired-8d"),
+            Err(StoreError::NotFound)
+        ));
+
+        store
+            .put_token(test_token("jti-expired-3d", now - Duration::days(3)))
+            .expect("put expired-3d token");
+        store
+            .put_token(test_token("jti-active", now + Duration::hours(1)))
+            .expect("put active token");
+        assert!(store.get_token("jti-expired-3d").is_ok());
+        assert!(store.get_token("jti-active").is_ok());
+    }
+
+    #[test]
+    fn prune_on_save_drops_expired_run_sessions() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        let store = Store::new(path.to_str().expect("path")).expect("store");
+        let now = Utc::now();
+
+        store
+            .put_session(test_run_session("run-expired", now - Duration::minutes(1)))
+            .expect("put expired run session");
+        assert!(matches!(
+            store.get_session("run-expired"),
+            Err(StoreError::NotFound)
+        ));
+
+        store
+            .put_session(test_run_session("run-active", now + Duration::minutes(5)))
+            .expect("put active run session");
+        assert!(store.get_session("run-active").is_ok());
+    }
+
+    #[test]
+    fn prune_on_save_drops_expired_refresh_sessions() {
+        let temp = tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        let store = Store::new(path.to_str().expect("path")).expect("store");
+        let now = Utc::now();
+
+        store
+            .put_refresh_session(test_refresh_session(
+                "refresh-expired",
+                now - Duration::days(1),
+            ))
+            .expect("put expired refresh session");
+        assert!(matches!(
+            store.get_refresh_session("refresh-expired"),
+            Err(StoreError::NotFound)
+        ));
+
+        store
+            .put_refresh_session(test_refresh_session(
+                "refresh-active",
+                now + Duration::days(30),
+            ))
+            .expect("put active refresh session");
+        assert!(store.get_refresh_session("refresh-active").is_ok());
+
+        let mut revoked = test_refresh_session("refresh-revoked", now + Duration::days(30));
+        revoked.revoked_at = Some(now);
+        store
+            .put_refresh_session(revoked)
+            .expect("put revoked refresh session");
+        let kept = store
+            .get_refresh_session("refresh-revoked")
+            .expect("revoked unexpired refresh session kept");
+        assert_eq!(kept.revoked_at, Some(now));
     }
 }
