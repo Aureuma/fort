@@ -141,6 +141,19 @@ impl Backend {
         write_dotenv(&path, &values).map_err(|_| VaultError::Io)
     }
 
+    pub fn delete(&self, repo: &str, env: &str, key: &str) -> Result<(), VaultError> {
+        let (repo, env) = normalize_target(repo, env)?;
+        let key = normalize_secret_key(key)?;
+        let _ = self.load_keyring_entry(&repo, &env)?;
+        let path = self.env_file_path(&repo, &env);
+        let _guard = self.write_lock.lock().expect("vault write lock poisoned");
+        let mut values = load_dotenv(&path, true)?;
+        if values.remove(&key).is_none() {
+            return Err(VaultError::NotFound);
+        }
+        write_dotenv(&path, &values).map_err(|_| VaultError::Io)
+    }
+
     pub fn ensure_scope(&self, repo: &str, env: &str) -> Result<bool, VaultError> {
         let (repo, env) = normalize_target(repo, env)?;
         let map_key = format!("{}/{}", repo.to_lowercase(), env.to_lowercase());

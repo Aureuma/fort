@@ -65,6 +65,8 @@ enum FortCommand {
     Get(GetArgs),
     #[command(about = "Write one secret value")]
     Set(SetArgs),
+    #[command(about = "Delete one secret value")]
+    Delete(DeleteArgs),
     #[command(about = "List secret key names (never values)")]
     List(ListArgs),
     #[command(name = "batch-get", about = "Print several secret values at once")]
@@ -645,6 +647,16 @@ struct SetArgs {
         help = "Compare-and-swap guard (reserved; the server does not enforce it yet)"
     )]
     cas_version: i64,
+}
+
+#[derive(Args)]
+struct DeleteArgs {
+    #[arg(long, help = "Policy repository scope, e.g. aureuma")]
+    repo: String,
+    #[arg(long, help = "Environment scope, e.g. dev or prod")]
+    env: String,
+    #[arg(long, help = "Secret key name")]
+    key: String,
 }
 
 #[derive(Args)]
@@ -1300,6 +1312,7 @@ impl Client {
             FortCommand::Auth(command) => self.cmd_auth(command.command),
             FortCommand::Get(args) => self.cmd_get(args),
             FortCommand::Set(args) => self.cmd_set(args),
+            FortCommand::Delete(args) => self.cmd_delete(args),
             FortCommand::List(args) => self.cmd_list(args),
             FortCommand::BatchGet(args) => self.cmd_batch_get(args),
             FortCommand::Scope(command) => self.cmd_scope(command.command),
@@ -2391,6 +2404,26 @@ impl Client {
                 "key": args.key,
                 "value": value,
                 "cas_version": args.cas_version
+            })),
+            true,
+        )?;
+        ensure_status(status, 200, &response)?;
+        if self.json {
+            print_json(&response)
+        } else {
+            println!("ok");
+            Ok(())
+        }
+    }
+
+    fn cmd_delete(&self, args: DeleteArgs) -> Result<()> {
+        let (status, response) = self.api_request(
+            Method::POST,
+            "/v1/secrets/delete",
+            Some(json!({
+                "repo": args.repo,
+                "env": args.env,
+                "key": args.key,
             })),
             true,
         )?;
