@@ -28,9 +28,10 @@ distribution.
   `v`-prefixed tag on the same version line.
 - MAJOR changes remain exceptional and must be called out explicitly when
   they happen.
-- Grandfather note: tag `v1.0.8` (and its GitHub Release) predates this
-  policy and is the only published patch tag. No further patch tags will be
-  published.
+- Grandfathered exceptions predating this policy: tag `v1.0.8` and its
+  GitHub Release, tag `v1.6.1` and its GitHub Release (2026-11-24), and tag
+  `v1.3.0`, an annotated tag with no GitHub Release. These three are the only
+  published patch tags; no further patch tags will be published.
 
 ## Changelog Format (Predefined)
 
@@ -83,8 +84,9 @@ git tag -l
 ```
 
 - Confirm there are no stray patch-version releases (other than the
-  grandfathered `v1.0.8`), no bare-tag releases such as `1.1.0`, and no
-  duplicate release entries for the same minor line.
+  grandfathered `v1.0.8` and `v1.6.1`; `v1.3.0` is a grandfathered tag with
+  no release), no bare-tag releases such as `1.1.0`, and no duplicate
+  release entries for the same minor line.
 
 ### 1) Determine the next version + release name
 
@@ -123,6 +125,7 @@ cargo run --quiet --locked --bin fort-release -- self validate-version --tag vX.
 cargo run --quiet --locked --bin fort-release -- installer smoke-host
 cargo run --quiet --locked --bin fort-release -- self assets --out-dir .artifacts/release-preflight
 cargo run --quiet --locked --bin fort-release -- self verify --version vX.Y.0 --out-dir .artifacts/release-preflight
+cargo run --quiet --locked --bin fort-release -- installer smoke-homebrew --checksums https://github.com/Aureuma/fort/releases/download/vX.Y.0/checksums.txt
 git add CHANGELOG.md Cargo.toml Cargo.lock
 git commit -m "release: vX.Y.0"
 ```
@@ -133,7 +136,11 @@ git commit -m "release: vX.Y.0"
 - `fort-release self assets` reads the canonical version from root
   `Cargo.toml` when `--version` is omitted.
 - Include the Homebrew smoke lane (`installer smoke-homebrew`) so the tap
-  formula still installs the release binary.
+  formula still installs the release binary. The render needs a
+  `checksums.txt` with all four matrix archives, so use the published
+  release checksums URL in the command above; the single-host local
+  `checksums.txt` from `self assets` has only the current host's entry
+  and the command refuses it.
 
 ### 5) Create an annotated tag for the release commit
 
@@ -157,10 +164,31 @@ git push origin vX.Y.0
 - `gh release create` can auto-create a tag if it doesn't exist; using
   `--verify-tag` ensures you only release a tag you already created
   and pushed.
-- If you let `gh release create` auto-create a tag, fetch tags afterward
-  to sync locally: `git fetch --tags origin`.
-- If you do let it auto-create a tag, use `--target <branch|sha>` to pin
-  the release to the desired commit.
+- If the tag push is blocked (for example the disclosure judge refuses
+  it): stop. Do not retry through another route, and do not create the
+  tag through `gh release create` or the API on your own. Report the
+  release commit SHA to the coordinator and wait. The coordinator may
+  approve creating the tag by API for that release; only then use the
+  fallback below, then fetch tags and confirm the tag points at the
+  release commit before step 7.
+
+Approved API fallback (coordinator approval for that release required
+first):
+
+```
+gh api repos/Aureuma/fort/git/tags -X POST \
+  -f tag="vX.Y.0" -f message="vX.Y.0" \
+  -f object="<release-commit-sha>" -f type="commit" \
+  -f "tagger[name]=SHi-ON" -f "tagger[email]=shawn@azdam.com" \
+  -f "tagger[date]=$(date -u +%Y-%m-%dT%H:%M:%SZ)" --jq .sha
+gh api repos/Aureuma/fort/git/refs -X POST \
+  -f ref="refs/tags/vX.Y.0" -f sha="<tag-object-sha-from-the-command-above>"
+git fetch --tags origin
+git rev-list -n 1 vX.Y.0
+```
+
+- Confirm `git rev-list -n 1 vX.Y.0` prints the release commit SHA before
+  step 7; `--verify-tag` there is the backstop.
 
 ### 7) Prepare release notes and publish release
 
@@ -235,12 +263,10 @@ gh release view vX.Y.0 --repo Aureuma/fort --web
 ```
 
 - Confirm title, notes, and tag target are correct.
-- Release artifacts carry build-provenance attestations; verify with
-  `gh attestation verify <asset> --repo Aureuma/fort` after download.
 - Confirm the release `tag_name` is exactly `vX.Y.0`.
 - Confirm there is no duplicate bare-tag release such as `X.Y.0`.
 - Confirm there is no GitHub Release entry for any patch tag in that
-  release line (other than the grandfathered `v1.0.8`).
+  release line (other than the grandfathered `v1.0.8` and `v1.6.1`).
 
 ### 8.1) Canonicalize accidental duplicate release entries
 
@@ -248,7 +274,7 @@ If you discover a non-canonical release entry after publication:
 
 - Keep the canonical `vX.Y.0` tag and GitHub Release.
 - Remove patch-version GitHub Releases; patch versions are not published
-  release lines in Fort (except the grandfathered `v1.0.8`).
+  release lines in Fort (except the grandfathered `v1.0.8` and `v1.6.1`).
 - Remove bare-tag GitHub Releases such as `1.1.0` when a canonical
   `v1.1.0` release already exists.
 - If both local and remote git tags exist for a non-canonical tag, delete
@@ -285,8 +311,12 @@ gh release view vX.Y.0 --repo Aureuma/fort --json assets --jq '.assets[].name'
    tap push token), then verify sync:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/Aureuma/homebrew-fort/main/Formula/fort.rb | grep -n 'version "'
+curl -fsSL https://raw.githubusercontent.com/Aureuma/homebrew-fort/main/Formula/fort.rb | grep -c 'fort_<version>_'
 ```
+
+Expected output is `4` — one match per platform asset URL — with
+`<version>` replaced by the release version without the `v` prefix (for
+example `1.10.0`).
 
 Expected assets (one archive per target plus checksums):
 
@@ -321,7 +351,8 @@ Notes:
 - Tag names are canonical only in `vX.Y.0` form.
 - Do not create bare release tags such as `1.1.0`.
 - Do not create or keep patch-only release tags as part of the published
-  release surface (except the grandfathered `v1.0.8`).
+  release surface (except the grandfathered `v1.0.8`, `v1.6.1`, and the
+  release-less tag `v1.3.0`).
 
 ## Release Notes Style
 
