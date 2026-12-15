@@ -23,6 +23,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Fixed `fort keys audit gemini` failing with 502: stored minter access
+  tokens expire within the hour, so the Gemini issuer now exchanges
+  service-account JSON keys (signed JWT grant) and authorized-user
+  refresh credentials for a fresh access token, cached in process.
+  Raw access tokens still pass through unchanged.
 - Pruned state records on save: token records revoked or expired more
   than 7 days ago, expired run sessions, and expired refresh sessions
   are dropped; active records are unchanged.
