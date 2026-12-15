@@ -26,6 +26,8 @@ All notable changes to this project will be documented in this file.
   in the README.
 - Extracted the GitHub Actions sealed-box nonce derivation into a helper
   pinned by a known-answer test ahead of the blake2 0.11 bump.
+- Updated blake2 to 0.11 and rewrote the nonce derivation with fixed
+  24-byte output; the known-answer test passes unchanged.
 
 ## [v1.9.0] - 2026-12-15
 
