@@ -3263,10 +3263,12 @@ fn fort_help_pages_have_no_blank_rows() {
         &["auth", "github", "list", "--help"],
         &["get", "--help"],
         &["set", "--help"],
+        &["delete", "--help"],
         &["list", "--help"],
         &["batch-get", "--help"],
         &["scope", "--help"],
         &["scope", "ensure", "--help"],
+        &["scope", "list", "--help"],
         &["run", "--help"],
         &["rotate", "--help"],
         &["rotate", "npm", "--help"],
@@ -5087,6 +5089,395 @@ fn fort_gemini_keys_multi_project_resolution() {
         "cli list dry-run missing project: {}",
         String::from_utf8_lossy(&output.stdout)
     );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn issue_agent_access_token(
+    fort: &str,
+    host: &str,
+    admin_token_path: &Path,
+    agent_id: &str,
+    bind: &str,
+    access_path: &Path,
+    refresh_path: &Path,
+) -> String {
+    run_ok(
+        fort,
+        &[
+            "--host",
+            host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "agent",
+            "create",
+            "--id",
+            agent_id,
+            "--type",
+            "workload",
+        ],
+    );
+    run_ok(
+        fort,
+        &[
+            "--host",
+            host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "agent",
+            "policy",
+            "set",
+            "--id",
+            agent_id,
+            "--bind",
+            bind,
+        ],
+    );
+    run_ok(
+        fort,
+        &[
+            "--host",
+            host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "auth",
+            "session",
+            "open",
+            "--agent",
+            agent_id,
+            "--access-ttl",
+            "3m",
+            "--refresh-ttl",
+            "30m",
+            "--refresh-token-out",
+            refresh_path.to_str().unwrap(),
+        ],
+    );
+    set_0600(&refresh_path.to_path_buf());
+    let fort_agent = std::env::var("CARGO_BIN_EXE_fort-agent").expect("fort-agent path");
+    run_ok(
+        &fort_agent,
+        &[
+            "--once",
+            "--host",
+            host,
+            "--refresh-token-file",
+            refresh_path.to_str().unwrap(),
+            "--token-path",
+            access_path.to_str().unwrap(),
+        ],
+    );
+    set_0600(&access_path.to_path_buf());
+    fs::read_to_string(access_path)
+        .expect("read agent access token")
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn secret_delete_allowed_with_set_removes_key_and_writes_audit() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, state_dir, mut child) = boot_keys_test_fortd(&temp);
+    let addr = host.trim_start_matches("http://").to_string();
+    let state_path = state_dir.join("state.json");
+    let access_path = temp.path().join("state/delete-agent.access");
+    let refresh_path = temp.path().join("state/delete-agent.refresh");
+    let agent_token = issue_agent_access_token(
+        &fort,
+        &host,
+        &admin_token_path,
+        "delete-agent",
+        "safe:dev:get,set,list",
+        &access_path,
+        &refresh_path,
+    );
+
+    run_ok(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "set",
+            "--repo",
+            "safe",
+            "--env",
+            "dev",
+            "--key",
+            "DELETE_ME",
+            "--value",
+            "gone-soon",
+        ],
+    );
+    let before = run_capture(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "list",
+            "--repo",
+            "safe",
+            "--env",
+            "dev",
+        ],
+    );
+    assert!(before.contains("DELETE_ME"), "list before delete: {before}");
+
+    run_ok(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "delete",
+            "--repo",
+            "safe",
+            "--env",
+            "dev",
+            "--key",
+            "DELETE_ME",
+        ],
+    );
+    let after = run_capture(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "list",
+            "--repo",
+            "safe",
+            "--env",
+            "dev",
+        ],
+    );
+    assert!(!after.contains("DELETE_ME"), "list after delete: {after}");
+
+    let (status, body) = raw_post(
+        &addr,
+        "/v1/secrets/delete",
+        &agent_token,
+        r#"{"repo":"safe","env":"dev","key":"DELETE_ME"}"#,
+    );
+    assert_eq!(status, 404, "second delete must be 404: {body}");
+
+    let state = fs::read_to_string(&state_path).expect("read state");
+    assert!(
+        state.contains("secret_delete") && state.contains("DELETE_ME"),
+        "audit event missing from state: {state}"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn secret_delete_forbidden_without_set_keeps_key() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+    let addr = host.trim_start_matches("http://").to_string();
+    let access_path = temp.path().join("state/noset-agent.access");
+    let refresh_path = temp.path().join("state/noset-agent.refresh");
+    let agent_token = issue_agent_access_token(
+        &fort,
+        &host,
+        &admin_token_path,
+        "noset-agent",
+        "safe:dev:get,list",
+        &access_path,
+        &refresh_path,
+    );
+
+    run_ok(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "set",
+            "--repo",
+            "safe",
+            "--env",
+            "dev",
+            "--key",
+            "KEEP_ME",
+            "--value",
+            "stay",
+        ],
+    );
+
+    let (status, body) = raw_post(
+        &addr,
+        "/v1/secrets/delete",
+        &agent_token,
+        r#"{"repo":"safe","env":"dev","key":"KEEP_ME"}"#,
+    );
+    assert_eq!(status, 403, "delete without set must be 403: {body}");
+
+    let listed = run_capture(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "list",
+            "--repo",
+            "safe",
+            "--env",
+            "dev",
+        ],
+    );
+    assert!(listed.contains("KEEP_ME"), "key must survive: {listed}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn scope_list_admin_sees_all_scopes() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+
+    let listed = run_capture(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "scope",
+            "list",
+        ],
+    );
+    for scope in ["safe/dev", "safe/prod", "core/dev"] {
+        assert!(listed.contains(scope), "missing {scope} in: {listed}");
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn scope_list_non_admin_gets_403() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+    let addr = host.trim_start_matches("http://").to_string();
+    let access_path = temp.path().join("state/scope-agent.access");
+    let refresh_path = temp.path().join("state/scope-agent.refresh");
+    let agent_token = issue_agent_access_token(
+        &fort,
+        &host,
+        &admin_token_path,
+        "scope-agent",
+        "safe:dev:get,list",
+        &access_path,
+        &refresh_path,
+    );
+
+    let (status, body) = raw_post(&addr, "/v1/scopes/list", &agent_token, "{}");
+    assert_eq!(status, 403, "non-admin scope list must be 403: {body}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn policy_get_self_non_admin_reads_own_policy() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+    let access_path = temp.path().join("state/self-agent.access");
+    let refresh_path = temp.path().join("state/self-agent.refresh");
+    let _token = issue_agent_access_token(
+        &fort,
+        &host,
+        &admin_token_path,
+        "self-agent",
+        "safe:dev:get",
+        &access_path,
+        &refresh_path,
+    );
+
+    let policy = run_capture(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "agent",
+            "policy",
+            "get",
+            "--id",
+            "self-agent",
+        ],
+    );
+    assert!(policy.contains("self-agent"), "policy output: {policy}");
+    assert!(policy.contains("safe"), "policy binding missing: {policy}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn policy_get_self_forbidden_for_another_id() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+    let access_path = temp.path().join("state/self-agent.access");
+    let refresh_path = temp.path().join("state/self-agent.refresh");
+    let _token = issue_agent_access_token(
+        &fort,
+        &host,
+        &admin_token_path,
+        "self-agent",
+        "safe:dev:get",
+        &access_path,
+        &refresh_path,
+    );
+    run_ok(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "agent",
+            "create",
+            "--id",
+            "other-agent",
+            "--type",
+            "workload",
+        ],
+    );
+
+    let output = Command::new(&fort)
+        .args([
+            "--host",
+            &host,
+            "--token-file",
+            access_path.to_str().unwrap(),
+            "agent",
+            "policy",
+            "get",
+            "--id",
+            "other-agent",
+        ])
+        .output()
+        .expect("run fort");
+    assert!(
+        !output.status.success(),
+        "non-admin must not read another policy: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("status=403"), "expected 403: {stderr}");
 
     let _ = child.kill();
     let _ = child.wait();

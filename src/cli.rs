@@ -65,6 +65,8 @@ enum FortCommand {
     Get(GetArgs),
     #[command(about = "Write one secret value")]
     Set(SetArgs),
+    #[command(about = "Delete one secret value")]
+    Delete(DeleteArgs),
     #[command(about = "List secret key names (never values)")]
     List(ListArgs),
     #[command(name = "batch-get", about = "Print several secret values at once")]
@@ -648,6 +650,16 @@ struct SetArgs {
 }
 
 #[derive(Args)]
+struct DeleteArgs {
+    #[arg(long, help = "Policy repository scope, e.g. aureuma")]
+    repo: String,
+    #[arg(long, help = "Environment scope, e.g. dev or prod")]
+    env: String,
+    #[arg(long, help = "Secret key name")]
+    key: String,
+}
+
+#[derive(Args)]
 struct ListArgs {
     #[arg(long, help = "Policy repository scope, e.g. aureuma")]
     repo: String,
@@ -681,6 +693,8 @@ struct ScopeCommand {
 enum ScopeSubcommand {
     #[command(about = "Create a repo/env encryption scope if missing (admin)")]
     Ensure(ScopeEnsureArgs),
+    #[command(about = "List known repo/env scopes (admin)")]
+    List,
 }
 
 #[derive(Args)]
@@ -1118,7 +1132,7 @@ struct AgentPolicyCommand {
 
 #[derive(Subcommand)]
 enum AgentPolicySubcommand {
-    #[command(about = "Show an agent policy (admin)")]
+    #[command(about = "Show an agent policy (admin, or the agent itself)")]
     Get(AgentGetArgs),
     #[command(about = "Replace an agent policy with new bindings (admin)")]
     Set(AgentPolicySetArgs),
@@ -1300,6 +1314,7 @@ impl Client {
             FortCommand::Auth(command) => self.cmd_auth(command.command),
             FortCommand::Get(args) => self.cmd_get(args),
             FortCommand::Set(args) => self.cmd_set(args),
+            FortCommand::Delete(args) => self.cmd_delete(args),
             FortCommand::List(args) => self.cmd_list(args),
             FortCommand::BatchGet(args) => self.cmd_batch_get(args),
             FortCommand::Scope(command) => self.cmd_scope(command.command),
@@ -2403,6 +2418,26 @@ impl Client {
         }
     }
 
+    fn cmd_delete(&self, args: DeleteArgs) -> Result<()> {
+        let (status, response) = self.api_request(
+            Method::POST,
+            "/v1/secrets/delete",
+            Some(json!({
+                "repo": args.repo,
+                "env": args.env,
+                "key": args.key,
+            })),
+            true,
+        )?;
+        ensure_status(status, 200, &response)?;
+        if self.json {
+            print_json(&response)
+        } else {
+            println!("ok");
+            Ok(())
+        }
+    }
+
     fn cmd_list(&self, args: ListArgs) -> Result<()> {
         let (status, response) = self.api_request(
             Method::POST,
@@ -2472,6 +2507,25 @@ impl Client {
                         }
                     );
                     Ok(())
+                }
+            }
+            ScopeSubcommand::List => {
+                let (status, response) =
+                    self.api_request(Method::POST, "/v1/scopes/list", Some(json!({})), true)?;
+                ensure_status(status, 200, &response)?;
+                if self.json {
+                    print_json(&response)
+                } else if let Some(scopes) = response["scopes"].as_array() {
+                    for scope in scopes {
+                        println!(
+                            "{}/{}",
+                            scope["repo"].as_str().unwrap_or_default(),
+                            scope["env"].as_str().unwrap_or_default()
+                        );
+                    }
+                    Ok(())
+                } else {
+                    print_json(&response)
                 }
             }
         }
