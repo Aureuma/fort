@@ -3,13 +3,19 @@
 //! Fort holds a Google minter credential in the safe (under policy scopes)
 //! and mints Google Cloud API keys through the API Keys v2 API:
 //! create (long-running operation) -> poll until done -> `getKeyString` once.
+//! The stored credential may be a raw OAuth2 access token, a service
+//! account JSON key, or an authorized-user JSON credential; the latter
+//! two are exchanged for a fresh access token (cached in process until
+//! shortly before expiry). See `resolve_bearer`.
 //!
 //! Issued key values are returned once to the caller and are never stored by
 //! Fort. Rotation guidance is advisory only: API keys do not expire, so the
 //! configured rotation interval is reported to callers but is NOT
 //! platform-enforced.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_GEMINI_API_BASE: &str = "https://apikeys.googleapis.com";
 const POLL_ATTEMPTS: u32 = 30;
@@ -113,6 +119,205 @@ fn provider_error(status: u16, payload: &serde_json::Value) -> GeminiError {
     GeminiError { status, detail }
 }
 
+const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+const ACCESS_TOKEN_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+const TOKEN_CACHE_SKEW: Duration = Duration::from_secs(60);
+
+fn token_cache() -> &'static Mutex<HashMap<String, (String, Instant)>> {
+    static CACHE: LazyLock<Mutex<HashMap<String, (String, Instant)>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &CACHE
+}
+
+fn cached_access_token(key: &str) -> Option<String> {
+    let cache = token_cache()
+        .lock()
+        .expect("gemini token cache lock poisoned");
+    cache
+        .get(key)
+        .filter(|(_, expires_at)| *expires_at > Instant::now())
+        .map(|(token, _)| token.clone())
+}
+
+fn cache_access_token(key: String, token: String, expires_in_secs: u64) {
+    let ttl = Duration::from_secs(expires_in_secs).saturating_sub(TOKEN_CACHE_SKEW);
+    let expires_at = Instant::now() + ttl;
+    let mut cache = token_cache()
+        .lock()
+        .expect("gemini token cache lock poisoned");
+    cache.insert(key, (token, expires_at));
+}
+
+/// Resolves the stored minter credential to a Google OAuth2 access token.
+///
+/// Stored values come in three shapes:
+/// - a raw OAuth2 access token (`ya29.…`): used as-is (it expires within
+///   the hour, so stored plaintext tokens go stale — see S07-16),
+/// - a service-account JSON key (`client_email` + `private_key`):
+///   exchanged via a signed JWT bearer grant,
+/// - an authorized-user JSON credential (`client_id` + `client_secret`
+///   + `refresh_token`): exchanged via the refresh-token grant.
+///
+/// Exchanged tokens are cached in process until shortly before expiry.
+pub fn resolve_bearer(stored: &str) -> Result<String, GeminiError> {
+    let stored = stored.trim();
+    if !stored.starts_with('{') {
+        return Ok(stored.to_string());
+    }
+    let parsed: serde_json::Value = serde_json::from_str(stored).map_err(|error| GeminiError {
+        status: 500,
+        detail: format!("gemini minter credential JSON is invalid: {error}"),
+    })?;
+    let field = |name: &str| {
+        parsed
+            .get(name)
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_string)
+    };
+    let token_uri = field("token_uri").unwrap_or_else(|| DEFAULT_TOKEN_URI.to_string());
+    if let (Some(email), Some(private_key)) = (field("client_email"), field("private_key")) {
+        if let Some(token) = cached_access_token(&email) {
+            return Ok(token);
+        }
+        let (token, expires_in) = exchange_service_account_token(&email, &private_key, &token_uri)?;
+        cache_access_token(email, token.clone(), expires_in);
+        return Ok(token);
+    }
+    if let (Some(client_id), Some(client_secret), Some(refresh_token)) = (
+        field("client_id"),
+        field("client_secret"),
+        field("refresh_token"),
+    ) {
+        let cache_key = format!("refresh:{client_id}");
+        if let Some(token) = cached_access_token(&cache_key) {
+            return Ok(token);
+        }
+        let (token, expires_in) =
+            exchange_refresh_token(&client_id, &client_secret, &refresh_token, &token_uri)?;
+        cache_access_token(cache_key, token.clone(), expires_in);
+        return Ok(token);
+    }
+    Err(GeminiError {
+        status: 500,
+        detail: "gemini minter credential JSON must be a service account key \
+                 (client_email + private_key) or an authorized-user credential \
+                 (client_id + client_secret + refresh_token)"
+            .to_string(),
+    })
+}
+
+fn token_exchange_error(status: u16, payload: &serde_json::Value) -> GeminiError {
+    let detail = payload
+        .get("error_description")
+        .and_then(|value| value.as_str())
+        .or_else(|| payload.get("error").and_then(|value| value.as_str()))
+        .unwrap_or("token exchange failed")
+        .to_string();
+    GeminiError { status, detail }
+}
+
+fn post_token_form(
+    token_uri: &str,
+    form: &[(&str, &str)],
+) -> Result<serde_json::Value, GeminiError> {
+    let client = api_client()?;
+    let response = client
+        .post(token_uri)
+        .form(form)
+        .send()
+        .map_err(|error| GeminiError {
+            status: 502,
+            detail: format!("token request failed: {error}"),
+        })?;
+    let status = response.status().as_u16();
+    let payload: serde_json::Value = response.json().unwrap_or(serde_json::Value::Null);
+    if !(200..300).contains(&status) {
+        return Err(token_exchange_error(status, &payload));
+    }
+    Ok(payload)
+}
+
+fn access_token_from(payload: &serde_json::Value) -> Result<(String, u64), GeminiError> {
+    let token = payload
+        .get("access_token")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| GeminiError {
+            status: 502,
+            detail: "token endpoint response missing access_token".to_string(),
+        })?
+        .to_string();
+    let expires_in = payload
+        .get("expires_in")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(3600);
+    Ok((token, expires_in))
+}
+
+fn exchange_service_account_token(
+    email: &str,
+    private_key_pem: &str,
+    token_uri: &str,
+) -> Result<(String, u64), GeminiError> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| GeminiError {
+            status: 500,
+            detail: format!("system clock before epoch: {error}"),
+        })?
+        .as_secs();
+    let claims = serde_json::json!({
+        "iss": email,
+        "scope": ACCESS_TOKEN_SCOPE,
+        "aud": token_uri,
+        "exp": now + 3600,
+        "iat": now,
+    });
+    let key =
+        jsonwebtoken::EncodingKey::from_rsa_pem(private_key_pem.as_bytes()).map_err(|error| {
+            GeminiError {
+                status: 500,
+                detail: format!("invalid service account private key: {error}"),
+            }
+        })?;
+    let assertion = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        &claims,
+        &key,
+    )
+    .map_err(|error| GeminiError {
+        status: 500,
+        detail: format!("sign service account assertion: {error}"),
+    })?;
+    let payload = post_token_form(
+        token_uri,
+        &[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            ("assertion", &assertion),
+        ],
+    )?;
+    access_token_from(&payload)
+}
+
+fn exchange_refresh_token(
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+    token_uri: &str,
+) -> Result<(String, u64), GeminiError> {
+    let payload = post_token_form(
+        token_uri,
+        &[
+            ("grant_type", "refresh_token"),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("refresh_token", refresh_token),
+        ],
+    )?;
+    access_token_from(&payload)
+}
+
 fn provider_post(
     api_base: &str,
     bearer: &str,
@@ -120,6 +325,7 @@ fn provider_post(
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, GeminiError> {
     let base = api_base_url(api_base)?;
+    let bearer = resolve_bearer(bearer)?;
     let client = api_client()?;
     let response = client
         .post(format!("{base}{path}"))
@@ -144,6 +350,7 @@ fn provider_get(
     path: &str,
 ) -> Result<serde_json::Value, GeminiError> {
     let base = api_base_url(api_base)?;
+    let bearer = resolve_bearer(bearer)?;
     let client = api_client()?;
     let response = client
         .get(format!("{base}{path}"))
@@ -167,6 +374,7 @@ fn provider_delete(
     path: &str,
 ) -> Result<serde_json::Value, GeminiError> {
     let base = api_base_url(api_base)?;
+    let bearer = resolve_bearer(bearer)?;
     let client = api_client()?;
     let response = client
         .delete(format!("{base}{path}"))
@@ -747,6 +955,243 @@ mod tests {
     fn encode_query_value_leaves_unreserved_and_escapes_reserved() {
         assert_eq!(encode_query_value("tok-2_~.x"), "tok-2_~.x");
         assert_eq!(encode_query_value("a/b+c"), "a%2Fb%2Bc");
+    }
+
+    fn test_rsa_pem() -> String {
+        let output = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("run openssl genpkey for test RSA key");
+        assert!(
+            output.status.success(),
+            "openssl genpkey failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("openssl output utf8")
+    }
+
+    struct TokenMock {
+        base: String,
+        requests: Arc<Mutex<Vec<(String, String, String)>>>,
+    }
+
+    fn start_token_mock(access_token: &'static str, expected_requests: usize) -> TokenMock {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock token endpoint");
+        let base = format!("http://{}", listener.local_addr().expect("mock addr"));
+        let requests: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().expect("accept mock token request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("read timeout");
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            raw.extend_from_slice(&buf[..read]);
+                            let text = String::from_utf8_lossy(&raw);
+                            if let Some(header_end) = text.find("\r\n\r\n") {
+                                let len = text[..header_end]
+                                    .lines()
+                                    .filter_map(|line| {
+                                        line.to_lowercase()
+                                            .strip_prefix("content-length:")
+                                            .map(str::to_string)
+                                    })
+                                    .next()
+                                    .and_then(|rest| rest.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if raw.len() >= header_end + 4 + len {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw).to_string();
+                let mut lines = text.lines();
+                let start = lines.next().unwrap_or_default().to_string();
+                let mut authorization = String::new();
+                let mut len = 0usize;
+                for line in lines {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let lowered = line.to_lowercase();
+                    if let Some(rest) = lowered.strip_prefix("authorization:") {
+                        authorization = rest.trim().to_string();
+                    }
+                    if let Some(rest) = lowered.strip_prefix("content-length:") {
+                        len = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let body_start = text
+                    .find("\r\n\r\n")
+                    .map(|idx| idx + 4)
+                    .unwrap_or(text.len());
+                let body = text
+                    .get(body_start..body_start + len)
+                    .unwrap_or("")
+                    .to_string();
+                recorded
+                    .lock()
+                    .expect("lock")
+                    .push((start.clone(), authorization, body));
+                let payload = if start.starts_with("POST /token") {
+                    format!(
+                        r#"{{"access_token":"{access_token}","expires_in":3600,"token_type":"Bearer"}}"#
+                    )
+                } else {
+                    r#"{"keys":[{"name":"projects/p/locations/global/keys/k1","displayName":"fort-test"}]}"#
+                        .to_string()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(format!("{head}{payload}").as_bytes());
+            }
+        });
+        TokenMock { base, requests }
+    }
+
+    #[test]
+    fn resolve_bearer_passes_raw_access_tokens_through() {
+        assert_eq!(resolve_bearer("ya29.fake").expect("raw token"), "ya29.fake");
+        assert_eq!(
+            resolve_bearer("  ya29.fake\n").expect("trimmed token"),
+            "ya29.fake"
+        );
+    }
+
+    #[test]
+    fn resolve_bearer_rejects_malformed_json_credentials() {
+        assert!(resolve_bearer("{not json").is_err());
+        assert!(resolve_bearer("{}").is_err());
+        assert!(resolve_bearer(r#"{"client_email":"a@b.c"}"#).is_err());
+    }
+
+    #[test]
+    fn service_account_json_exchanges_signed_jwt_for_access_token() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mock = start_token_mock("mock-sa-token", 3);
+        let email = "minter@r2-16-sa-test.iam.gserviceaccount.com";
+        let stored = serde_json::json!({
+            "type": "service_account",
+            "client_email": email,
+            "private_key": test_rsa_pem(),
+            "token_uri": format!("{}/token", mock.base),
+        })
+        .to_string();
+
+        let keys = list_keys(&mock.base, &stored, "p").expect("first list");
+        assert_eq!(keys.len(), 1);
+        let keys = list_keys(&mock.base, &stored, "p").expect("second list");
+        assert_eq!(keys.len(), 1);
+
+        let requests = mock.requests.lock().expect("lock").clone();
+        let token_hits: Vec<_> = requests
+            .iter()
+            .filter(|(line, _, _)| line.starts_with("POST /token"))
+            .collect();
+        assert_eq!(
+            token_hits.len(),
+            1,
+            "second list must reuse cached token: {requests:?}"
+        );
+        let list_hits: Vec<_> = requests
+            .iter()
+            .filter(|(line, _, _)| line.starts_with("GET /v2/projects/p/locations/global/keys"))
+            .collect();
+        assert_eq!(list_hits.len(), 2);
+        assert!(
+            list_hits.iter().all(|(_, authorization, _)| {
+                authorization.eq_ignore_ascii_case("Bearer mock-sa-token")
+            }),
+            "list calls must carry the exchanged token: {requests:?}"
+        );
+
+        let body = &token_hits[0].2;
+        assert!(
+            body.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"),
+            "token form missing jwt-bearer grant: {body}"
+        );
+        let assertion = body
+            .split("assertion=")
+            .nth(1)
+            .expect("assertion form field");
+        let header_b64 = assertion.split('.').next().expect("jwt header");
+        let header_raw = URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .expect("decode jwt header");
+        let header: serde_json::Value = serde_json::from_slice(&header_raw).expect("header json");
+        assert_eq!(header["alg"], "RS256");
+        let payload_b64 = assertion.split('.').nth(1).expect("jwt payload");
+        let payload_raw = URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .expect("decode jwt payload");
+        let claims: serde_json::Value = serde_json::from_slice(&payload_raw).expect("claims json");
+        assert_eq!(claims["iss"], email);
+        assert_eq!(claims["aud"], format!("{}/token", mock.base));
+        assert_eq!(
+            claims["scope"],
+            "https://www.googleapis.com/auth/cloud-platform"
+        );
+    }
+
+    #[test]
+    fn authorized_user_json_exchanges_refresh_token() {
+        let mock = start_token_mock("mock-refresh-token", 2);
+        let stored = serde_json::json!({
+            "type": "authorized_user",
+            "client_id": "r2-16-refresh-test-client",
+            "client_secret": "test-secret",
+            "refresh_token": "test-refresh-token",
+            "token_uri": format!("{}/token", mock.base),
+        })
+        .to_string();
+
+        let keys = list_keys(&mock.base, &stored, "p").expect("list");
+        assert_eq!(keys.len(), 1);
+
+        let requests = mock.requests.lock().expect("lock").clone();
+        let token_hits: Vec<_> = requests
+            .iter()
+            .filter(|(line, _, _)| line.starts_with("POST /token"))
+            .collect();
+        assert_eq!(token_hits.len(), 1);
+        let body = &token_hits[0].2;
+        assert!(body.contains("grant_type=refresh_token"), "body: {body}");
+        assert!(
+            body.contains("refresh_token=test-refresh-token"),
+            "body: {body}"
+        );
+        assert!(
+            body.contains("client_id=r2-16-refresh-test-client"),
+            "body: {body}"
+        );
+        let list_hits: Vec<_> = requests
+            .iter()
+            .filter(|(line, _, _)| line.starts_with("GET /v2/"))
+            .collect();
+        assert_eq!(list_hits.len(), 1);
+        assert!(
+            list_hits[0]
+                .1
+                .eq_ignore_ascii_case("Bearer mock-refresh-token"),
+            "list call must carry the exchanged token: {requests:?}"
+        );
     }
 
     /// Live probe against the real Google API. Gated: runs only when
