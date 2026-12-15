@@ -172,6 +172,7 @@ fn router(state: AppState) -> Router {
             post(handle_gemini_keys_validate),
         )
         .route("/v1/scopes/ensure", post(handle_scope_ensure))
+        .route("/v1/scopes/list", post(handle_scope_list))
         .route("/v1/run/session/open", post(handle_run_session_open))
         .route(
             "/v1/run/session/materialize",
@@ -2144,6 +2145,33 @@ async fn handle_scope_ensure(
     Ok(Json(
         json!({ "repo": repo, "env": env, "created": created }),
     ))
+}
+
+async fn handle_scope_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let actor = require_admin(&headers, &state)?;
+    let scopes = state.vault.list_scopes().map_err(|error| match error {
+        VaultError::Invalid => ApiError::new(StatusCode::BAD_REQUEST, "invalid secret target"),
+        _ => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "scope list failed"),
+    })?;
+    add_audit(
+        &state,
+        &actor.agent_id,
+        "scope_list",
+        "",
+        "",
+        "",
+        "allow",
+        "",
+    );
+    Ok(Json(json!({
+        "scopes": scopes
+            .iter()
+            .map(|(repo, env)| json!({ "repo": repo, "env": env }))
+            .collect::<Vec<_>>(),
+    })))
 }
 
 #[derive(Deserialize)]

@@ -3268,6 +3268,7 @@ fn fort_help_pages_have_no_blank_rows() {
         &["batch-get", "--help"],
         &["scope", "--help"],
         &["scope", "ensure", "--help"],
+        &["scope", "list", "--help"],
         &["run", "--help"],
         &["rotate", "--help"],
         &["rotate", "npm", "--help"],
@@ -5335,6 +5336,54 @@ fn secret_delete_forbidden_without_set_keeps_key() {
         ],
     );
     assert!(listed.contains("KEEP_ME"), "key must survive: {listed}");
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn scope_list_admin_sees_all_scopes() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+
+    let listed = run_capture(
+        &fort,
+        &[
+            "--host",
+            &host,
+            "--token-file",
+            admin_token_path.to_str().unwrap(),
+            "scope",
+            "list",
+        ],
+    );
+    for scope in ["safe/dev", "safe/prod", "core/dev"] {
+        assert!(listed.contains(scope), "missing {scope} in: {listed}");
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn scope_list_non_admin_gets_403() {
+    let temp = TempDir::new().expect("tempdir");
+    let (host, fort, admin_token_path, _state_dir, mut child) = boot_keys_test_fortd(&temp);
+    let addr = host.trim_start_matches("http://").to_string();
+    let access_path = temp.path().join("state/scope-agent.access");
+    let refresh_path = temp.path().join("state/scope-agent.refresh");
+    let agent_token = issue_agent_access_token(
+        &fort,
+        &host,
+        &admin_token_path,
+        "scope-agent",
+        "safe:dev:get,list",
+        &access_path,
+        &refresh_path,
+    );
+
+    let (status, body) = raw_post(&addr, "/v1/scopes/list", &agent_token, "{}");
+    assert_eq!(status, 403, "non-admin scope list must be 403: {body}");
 
     let _ = child.kill();
     let _ = child.wait();
