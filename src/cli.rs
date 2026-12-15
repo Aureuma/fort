@@ -83,6 +83,8 @@ enum FortCommand {
     Keys(KeysCommand),
     #[command(about = "Manage agents and policies (admin)")]
     Agent(AgentCommand),
+    #[command(about = "List audit events (admin)")]
+    Audit(AuditCommand),
 }
 
 #[derive(Args)]
@@ -1040,6 +1042,27 @@ struct AuthGithubUnenrollArgs {
 }
 
 #[derive(Args)]
+struct AuditCommand {
+    #[command(subcommand)]
+    command: AuditSubcommand,
+}
+
+#[derive(Subcommand)]
+enum AuditSubcommand {
+    #[command(about = "List audit events since a time (admin)")]
+    List(AuditListArgs),
+}
+
+#[derive(Args)]
+struct AuditListArgs {
+    #[arg(
+        long,
+        help = "Lower time bound: duration (1h, 30m, 7d, bare seconds) or RFC3339 timestamp"
+    )]
+    since: String,
+}
+
+#[derive(Args)]
 struct AgentCommand {
     #[command(subcommand)]
     command: AgentSubcommand,
@@ -1323,7 +1346,45 @@ impl Client {
             FortCommand::R2(command) => self.cmd_r2(command.command),
             FortCommand::Keys(command) => self.cmd_keys(command.command),
             FortCommand::Agent(command) => self.cmd_agent(command.command),
+            FortCommand::Audit(command) => self.cmd_audit(command.command),
         }
+    }
+
+    fn cmd_audit(&self, command: AuditSubcommand) -> Result<()> {
+        match command {
+            AuditSubcommand::List(args) => self.cmd_audit_list(args),
+        }
+    }
+
+    fn cmd_audit_list(&self, args: AuditListArgs) -> Result<()> {
+        let since = parse_audit_since(&args.since)?;
+        let (status, response) = self.api_request(
+            Method::POST,
+            "/v1/audit/list",
+            Some(json!({
+                "since": since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            })),
+            true,
+        )?;
+        ensure_status(status, 200, &response)?;
+        if self.json {
+            return print_json(&response);
+        }
+        let empty = Vec::new();
+        for event in response["events"].as_array().unwrap_or(&empty) {
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                event["created_at"].as_str().unwrap_or_default(),
+                event["agent_id"].as_str().unwrap_or_default(),
+                event["action"].as_str().unwrap_or_default(),
+                event["decision"].as_str().unwrap_or_default(),
+                event["repo"].as_str().unwrap_or_default(),
+                event["env"].as_str().unwrap_or_default(),
+                event["key"].as_str().unwrap_or_default(),
+                event["reason"].as_str().unwrap_or_default(),
+            );
+        }
+        Ok(())
     }
 
     fn api_request(
@@ -4067,6 +4128,33 @@ fn parse_binding(raw: &str) -> Result<Binding> {
     })
 }
 
+fn parse_audit_since(raw: &str) -> Result<chrono::DateTime<Utc>> {
+    let raw = raw.trim();
+    if let Ok(instant) = raw.parse::<chrono::DateTime<Utc>>() {
+        return Ok(instant);
+    }
+    let invalid = || {
+        anyhow!(
+            "invalid --since {raw:?}: use a duration (1h, 30m, 7d, bare seconds) or an RFC3339 timestamp"
+        )
+    };
+    let (digits, unit) = raw
+        .find(|ch: char| !ch.is_ascii_digit())
+        .map_or((raw, ""), |split| raw.split_at(split));
+    let amount: i64 = digits.parse().map_err(|_| invalid())?;
+    if amount <= 0 {
+        return Err(invalid());
+    }
+    let duration = match unit {
+        "" | "s" => ChronoDuration::seconds(amount),
+        "m" => ChronoDuration::minutes(amount),
+        "h" => ChronoDuration::hours(amount),
+        "d" => ChronoDuration::days(amount),
+        _ => return Err(invalid()),
+    };
+    Ok(Utc::now() - duration)
+}
+
 fn ensure_status(status: u16, expected: u16, body: &Value) -> Result<()> {
     if status == expected {
         return Ok(());
@@ -4621,5 +4709,47 @@ mod tests {
 
         let missing = dir.path().join("missing.token").display().to_string();
         assert!(read_fresh_access_token(&missing).is_none());
+    }
+
+    #[test]
+    fn audit_since_parses_durations_and_rfc3339() {
+        let fixed = parse_audit_since("2026-12-15T10:30:00Z").expect("rfc3339");
+        assert_eq!(
+            fixed.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "2026-12-15T10:30:00Z"
+        );
+        for (raw, max_age_seconds) in [
+            ("1h", 3600),
+            ("30m", 1800),
+            ("7d", 604800),
+            ("90", 90),
+            ("45s", 45),
+        ] {
+            let before = Utc::now();
+            let since = parse_audit_since(raw).expect("duration");
+            let after = Utc::now();
+            let expected_before = before - ChronoDuration::seconds(max_age_seconds);
+            let expected_after = after - ChronoDuration::seconds(max_age_seconds);
+            assert!(
+                since >= expected_before && since <= expected_after,
+                "{raw}: {since} outside [{expected_before}, {expected_after}]"
+            );
+        }
+        for raw in ["bogus", "", "0h", "-1h", "1w", "h"] {
+            assert!(parse_audit_since(raw).is_err(), "{raw:?} must fail");
+        }
+    }
+
+    #[test]
+    fn audit_list_command_parses() {
+        let cli =
+            FortCli::try_parse_from(["fort", "audit", "list", "--since", "1h"]).expect("parse");
+        match cli.command {
+            FortCommand::Audit(command) => match command.command {
+                AuditSubcommand::List(args) => assert_eq!(args.since, "1h"),
+            },
+            _ => panic!("expected audit command"),
+        }
+        assert!(FortCli::try_parse_from(["fort", "audit", "list"]).is_err());
     }
 }
