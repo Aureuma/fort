@@ -693,6 +693,8 @@ struct ScopeCommand {
 enum ScopeSubcommand {
     #[command(about = "Create a repo/env encryption scope if missing (admin)")]
     Ensure(ScopeEnsureArgs),
+    #[command(about = "List known repo/env scopes (admin)")]
+    List,
 }
 
 #[derive(Args)]
@@ -2505,6 +2507,25 @@ impl Client {
                         }
                     );
                     Ok(())
+                }
+            }
+            ScopeSubcommand::List => {
+                let (status, response) =
+                    self.api_request(Method::POST, "/v1/scopes/list", Some(json!({})), true)?;
+                ensure_status(status, 200, &response)?;
+                if self.json {
+                    print_json(&response)
+                } else if let Some(scopes) = response["scopes"].as_array() {
+                    for scope in scopes {
+                        println!(
+                            "{}/{}",
+                            scope["repo"].as_str().unwrap_or_default(),
+                            scope["env"].as_str().unwrap_or_default()
+                        );
+                    }
+                    Ok(())
+                } else {
+                    print_json(&response)
                 }
             }
         }
