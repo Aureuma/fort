@@ -141,6 +141,19 @@ impl Backend {
         write_dotenv(&path, &values).map_err(|_| VaultError::Io)
     }
 
+    pub fn delete(&self, repo: &str, env: &str, key: &str) -> Result<(), VaultError> {
+        let (repo, env) = normalize_target(repo, env)?;
+        let key = normalize_secret_key(key)?;
+        let _ = self.load_keyring_entry(&repo, &env)?;
+        let path = self.env_file_path(&repo, &env);
+        let _guard = self.write_lock.lock().expect("vault write lock poisoned");
+        let mut values = load_dotenv(&path, true)?;
+        if values.remove(&key).is_none() {
+            return Err(VaultError::NotFound);
+        }
+        write_dotenv(&path, &values).map_err(|_| VaultError::Io)
+    }
+
     pub fn ensure_scope(&self, repo: &str, env: &str) -> Result<bool, VaultError> {
         let (repo, env) = normalize_target(repo, env)?;
         let map_key = format!("{}/{}", repo.to_lowercase(), env.to_lowercase());
@@ -176,6 +189,27 @@ impl Backend {
         self.validate_single_key_material(&doc)?;
         write_keyring_doc(&self.keyring_path, &doc).map_err(|_| VaultError::Io)?;
         Ok(true)
+    }
+
+    pub fn list_scopes(&self) -> Result<Vec<(String, String)>, VaultError> {
+        let doc = self.read_keyring_doc()?;
+        self.validate_single_key_material(&doc)?;
+        let mut scopes: Vec<(String, String)> = doc
+            .entries
+            .values()
+            .filter_map(|entry| {
+                let repo = entry.repo.trim();
+                let env = entry.env.trim();
+                if repo.is_empty() || env.is_empty() {
+                    None
+                } else {
+                    Some((repo.to_string(), env.to_string()))
+                }
+            })
+            .collect();
+        scopes.sort();
+        scopes.dedup();
+        Ok(scopes)
     }
 
     fn env_file_path(&self, repo: &str, env: &str) -> PathBuf {
