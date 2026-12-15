@@ -13,6 +13,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Pruned state records on save: token records revoked or expired more
+  than 7 days ago, expired run sessions, and expired refresh sessions
+  are dropped; active records are unchanged.
+
 ## [v1.10.0] - 2026-12-15
 
 ### Added
