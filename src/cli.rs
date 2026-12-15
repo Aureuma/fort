@@ -15,8 +15,8 @@ use base64::{
     engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
 };
 use blake2::{
-    Blake2bVar,
-    digest::{Update, VariableOutput},
+    Blake2b,
+    digest::{Digest, consts::U24},
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::{Args, Parser, Subcommand};
@@ -3975,13 +3975,12 @@ fn encode_path_segment(value: &str) -> String {
 }
 
 fn sealed_box_nonce(ephemeral_pub: &[u8; 32], recipient_pub: &[u8; 32]) -> [u8; 24] {
-    let mut nonce_hash = Blake2bVar::new(24).expect("24-byte blake2b variable output is valid");
-    nonce_hash.update(ephemeral_pub);
-    nonce_hash.update(recipient_pub);
+    let mut hasher = Blake2b::<U24>::new();
+    hasher.update(ephemeral_pub);
+    hasher.update(recipient_pub);
+    let digest = hasher.finalize();
     let mut nonce = [0_u8; 24];
-    nonce_hash
-        .finalize_variable(&mut nonce)
-        .expect("24-byte blake2b variable output finalizes");
+    nonce.copy_from_slice(&digest);
     nonce
 }
 
