@@ -13,6 +13,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed duplicated and missing test attributes in the CLI test module so
+  the full test suite runs under clippy with warnings denied.
+
 ## [v1.8.0] - 2026-12-01
 
 ### Removed
