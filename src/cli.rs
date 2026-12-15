@@ -4263,7 +4263,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn gemini_audit_matches_names_ids_and_display_names() {
         let name = "projects/p/locations/global/keys/k1";
         assert!(gemini_audit_matches(name, "first", name));
@@ -4274,6 +4273,7 @@ mod tests {
         assert!(!gemini_audit_matches(name, "", "first"));
     }
 
+    #[test]
     fn github_secret_name_is_required() {
         let error = validate_github_secret_name("").expect_err("secret name required");
         assert!(error.to_string().contains("GitHub secret name is required"));
