@@ -191,6 +191,27 @@ impl Backend {
         Ok(true)
     }
 
+    pub fn list_scopes(&self) -> Result<Vec<(String, String)>, VaultError> {
+        let doc = self.read_keyring_doc()?;
+        self.validate_single_key_material(&doc)?;
+        let mut scopes: Vec<(String, String)> = doc
+            .entries
+            .values()
+            .filter_map(|entry| {
+                let repo = entry.repo.trim();
+                let env = entry.env.trim();
+                if repo.is_empty() || env.is_empty() {
+                    None
+                } else {
+                    Some((repo.to_string(), env.to_string()))
+                }
+            })
+            .collect();
+        scopes.sort();
+        scopes.dedup();
+        Ok(scopes)
+    }
+
     fn env_file_path(&self, repo: &str, env: &str) -> PathBuf {
         self.safe_root.join(repo).join(format!(".env.{env}"))
     }
