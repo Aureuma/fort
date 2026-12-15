@@ -13,10 +13,29 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.9.0] - 2026-12-15
+
+### Added
+
+- Added a Gemini leg to `fort keys audit` that detects client-side drift
+  between local key records and Gemini.
+
+### Changed
+
+- Raised rand to 0.10.4 (with Rng and RngExt import updates for the new
+  API), clap to 4.6.9, toml to 1.2.3, url to 2.5.9, and libc to 0.2.191.
+
 ### Fixed
 
+- Fixed validate reporting soft-deleted Gemini keys as invalid instead of
+  active.
+- Fixed the container safe volume path to the VVPS location.
 - Fixed duplicated and missing test attributes in the CLI test module so
   the full test suite runs under clippy with warnings denied.
+
+### Removed
+
+- Removed retired integration references from the codebase and docs.
 
 ## [v1.8.0] - 2026-12-01
 
