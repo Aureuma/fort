@@ -3974,6 +3974,17 @@ fn encode_path_segment(value: &str) -> String {
     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
 }
 
+fn sealed_box_nonce(ephemeral_pub: &[u8; 32], recipient_pub: &[u8; 32]) -> [u8; 24] {
+    let mut nonce_hash = Blake2bVar::new(24).expect("24-byte blake2b variable output is valid");
+    nonce_hash.update(ephemeral_pub);
+    nonce_hash.update(recipient_pub);
+    let mut nonce = [0_u8; 24];
+    nonce_hash
+        .finalize_variable(&mut nonce)
+        .expect("24-byte blake2b variable output finalizes");
+    nonce
+}
+
 fn encrypt_github_actions_secret_value(public_key: &str, plaintext: &str) -> Result<String> {
     let pub_bytes = BASE64
         .decode(public_key.trim())
@@ -3989,14 +4000,9 @@ fn encrypt_github_actions_secret_value(public_key: &str, plaintext: &str) -> Res
             .map_err(|_| anyhow!("invalid github actions public key length"))?,
     );
     let ephemeral_secret = CryptoBoxSecretKey::generate(&mut OsRng);
-    let ephemeral_pub_bytes = ephemeral_secret.public_key().as_bytes().to_owned();
-    let mut nonce_hash = Blake2bVar::new(24).context("init github actions secret nonce hash")?;
-    nonce_hash.update(&ephemeral_pub_bytes);
-    nonce_hash.update(recipient_pub.as_bytes());
-    let mut nonce_bytes = [0_u8; 24];
-    nonce_hash
-        .finalize_variable(&mut nonce_bytes)
-        .context("finalize github actions secret nonce hash")?;
+    let ephemeral_pub = ephemeral_secret.public_key();
+    let ephemeral_pub_bytes = ephemeral_pub.as_bytes().to_owned();
+    let nonce_bytes = sealed_box_nonce(ephemeral_pub.as_bytes(), recipient_pub.as_bytes());
     let nonce = GenericArray::clone_from_slice(&nonce_bytes);
     let cipher = SalsaBox::new(&recipient_pub, &ephemeral_secret);
     let sealed = cipher
@@ -4144,6 +4150,45 @@ fn sanitized_child_env(current: Vec<(String, String)>) -> BTreeMap<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sealed_box_nonce_matches_known_answers() {
+        // Expected bytes pin the pre-0.11 Blake2bVar derivation: ephemeral
+        // public key bytes followed by recipient public key bytes, 24-byte
+        // variable BLAKE2b output. The blake2 0.11 rewrite must not move them.
+        const CASES: [(&str, &str, &str); 3] = [
+            (
+                "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+                "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+                "aa054507b4916837a6d2b35b1ce7c525facdb7868ed55a8a",
+            ),
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "5555555555555555555555555555555555555555555555555555555555555555",
+                "b771a310ec2512d61279512d70db7e13cb247387a8d0c196",
+            ),
+            (
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "dbc782a293af1d59fef0f4da46bd7e91601ea80623edd59d",
+            ),
+        ];
+        for (ephemeral, recipient, expected) in CASES {
+            let ephemeral_pub: [u8; 32] = hex::decode(ephemeral)
+                .expect("ephemeral hex")
+                .try_into()
+                .expect("ephemeral length");
+            let recipient_pub: [u8; 32] = hex::decode(recipient)
+                .expect("recipient hex")
+                .try_into()
+                .expect("recipient length");
+            assert_eq!(
+                hex::encode(sealed_box_nonce(&ephemeral_pub, &recipient_pub)),
+                expected,
+                "ephemeral={ephemeral} recipient={recipient}"
+            );
+        }
+    }
 
     #[test]
     fn set_value_file_requires_a_strict_nonempty_secret_file() {
