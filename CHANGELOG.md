@@ -13,6 +13,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.10.0] - 2026-12-15
+
 ### Added
 
 - Added `fort delete` to remove one secret key from a scope, gated by the
