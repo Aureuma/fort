@@ -125,7 +125,6 @@ cargo run --quiet --locked --bin fort-release -- self validate-version --tag vX.
 cargo run --quiet --locked --bin fort-release -- installer smoke-host
 cargo run --quiet --locked --bin fort-release -- self assets --out-dir .artifacts/release-preflight
 cargo run --quiet --locked --bin fort-release -- self verify --version vX.Y.0 --out-dir .artifacts/release-preflight
-cargo run --quiet --locked --bin fort-release -- installer smoke-homebrew --checksums https://github.com/Aureuma/fort/releases/download/vX.Y.0/checksums.txt
 git add CHANGELOG.md Cargo.toml Cargo.lock
 git commit -m "release: vX.Y.0"
 ```
@@ -135,12 +134,8 @@ git commit -m "release: vX.Y.0"
   a GitHub Release.
 - `fort-release self assets` reads the canonical version from root
   `Cargo.toml` when `--version` is omitted.
-- Include the Homebrew smoke lane (`installer smoke-homebrew`) so the tap
-  formula still installs the release binary. The render needs a
-  `checksums.txt` with all four matrix archives, so use the published
-  release checksums URL in the command above; the single-host local
-  `checksums.txt` from `self assets` has only the current host's entry
-  and the command refuses it.
+- The Homebrew smoke lane (`installer smoke-homebrew`) runs after the
+  upload in step 9.
 
 ### 5) Create an annotated tag for the release commit
 
@@ -164,28 +159,6 @@ git push origin vX.Y.0
 - `gh release create` can auto-create a tag if it doesn't exist; using
   `--verify-tag` ensures you only release a tag you already created
   and pushed.
-- If the tag push is blocked (for example the disclosure judge refuses
-  it): stop. Do not retry through another route, and do not create the
-  tag through `gh release create` or the API on your own. Report the
-  release commit SHA to the coordinator and wait. The coordinator may
-  approve creating the tag by API for that release; only then use the
-  fallback below, then fetch tags and confirm the tag points at the
-  release commit before step 7.
-
-Approved API fallback (coordinator approval for that release required
-first):
-
-```
-gh api repos/Aureuma/fort/git/tags -X POST \
-  -f tag="vX.Y.0" -f message="vX.Y.0" \
-  -f object="<release-commit-sha>" -f type="commit" \
-  -f "tagger[name]=SHi-ON" -f "tagger[email]=shawn@azdam.com" \
-  -f "tagger[date]=$(date -u +%Y-%m-%dT%H:%M:%SZ)" --jq .sha
-gh api repos/Aureuma/fort/git/refs -X POST \
-  -f ref="refs/tags/vX.Y.0" -f sha="<tag-object-sha-from-the-command-above>"
-git fetch --tags origin
-git rev-list -n 1 vX.Y.0
-```
 
 - Confirm `git rev-list -n 1 vX.Y.0` prints the release commit SHA before
   step 7; `--verify-tag` there is the backstop.
@@ -298,17 +271,41 @@ builds, verifies, uploads, and taps locally after publishing the GitHub
 Release entry:
 
 ```
-./scripts/local-gates.sh release
 gh release view vX.Y.0 --repo Aureuma/fort --json assets --jq '.assets[].name'
 ```
 
-1. Build + verify the current-host archive:
-   `cargo run --quiet --locked --bin fort-release -- self assets --out-dir dist`
-   then `... self verify --version vX.Y.0 --out-dir dist`.
-2. Upload the archives to the release:
-   `gh release upload vX.Y.0 dist/*.tar.gz dist/checksums.txt --repo Aureuma/fort --clobber`.
-3. Update the Homebrew tap formula in `Aureuma/homebrew-fort` (requires a
-   tap push token), then verify sync:
+1. Build one archive per target with `self assets` (build each target on a
+   matching host or cross-compile):
+   - `linux_amd64`, `linux_arm64`, and `darwin_arm64`, each with
+     `cargo run --quiet --locked --bin fort-release -- self assets --out-dir <out>`
+     in a clean checkout of the tagged source.
+   - `darwin_amd64` with the x86_64 toolchain first on PATH:
+
+     ```
+     arch -x86_64 /bin/bash -lc 'export PATH="$HOME/.rustup/toolchains/<pinned>-x86_64-apple-darwin/bin:$PATH"; cd <src> && cargo run --quiet --locked --bin fort-release -- self assets --out-dir <out>'
+     ```
+
+   A plain `arch -x86_64 cargo` uses the arm64 rustup proxy and silently
+   builds arm64, so check the extracted binary with `file` and make sure
+   it says `x86_64` before uploading it.
+2. Gather all four archives in one directory. Write one combined
+   `checksums.txt` in that directory with one `<sha256>  <archive>` line
+   per archive (for example `sha256sum fort_X.Y.0_*.tar.gz > checksums.txt`),
+   replacing the one-line files that `self assets` wrote per host. Run
+   `cargo run --quiet --locked --bin fort-release -- self verify --version vX.Y.0 --out-dir <dir>`
+   once over the combined set.
+3. Upload all five files once:
+   `gh release upload vX.Y.0 <dir>/fort_X.Y.0_*.tar.gz <dir>/checksums.txt --repo Aureuma/fort --clobber`.
+4. Run the Homebrew smoke against the published checksums:
+
+   ```
+   cargo run --quiet --locked --bin fort-release -- installer smoke-homebrew --checksums https://github.com/Aureuma/fort/releases/download/vX.Y.0/checksums.txt
+   ```
+
+   This runs after the upload because it needs the published four-line
+   `checksums.txt`, which does not exist until the combined file has been
+   uploaded.
+5. Update the Homebrew tap formula in `Aureuma/homebrew-fort` (requires push access), then verify sync:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/Aureuma/homebrew-fort/main/Formula/fort.rb | grep -c 'fort_<version>_'

@@ -13,6 +13,43 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [v1.12.0] - 2026-12-16
+
+### Removed
+
+- Removed all Gemini minter bindings (`gcp-terra-terrabillion`,
+  `gcp-lingospeak` and `gcp-releasemind`) and the Gemini issuer default
+  from the container config. None of those projects uses Fort to issue
+  Gemini keys, and the stored minter tokens had expired. `fort keys ...
+  gemini` requests now fail fast with an unknown-project or
+  not-configured error.
+
+### Changed
+
+- Documented the Fort server deploy on VVPS in `docs/RELEASING.md` and
+  moved the Homebrew smoke check to after the release upload, where the
+  published checksums are available.
+- Updated quinn-proto to 0.11.19 in `Cargo.lock` (Dependabot #62). This
+  covers the optional `http3` path, which shipped builds do not enable,
+  so the update cleans up the lockfile without changing shipped code.
+
+### Security
+
+- Updated rustls to 0.23.49 and rustls-webpki to 0.103.17 (Dependabot
+  #65). This is a fix for TLS handshake and session-debug issues
+  reported by Dependabot.
+- Updated ecies to 0.3.0 (k256 0.14, crypto-bigint 0.7.11) for
+  RUSTSEC-2026-0387. Ciphertexts stay compatible both ways with 0.2,
+  checked with 200 round trips in each direction.
+- Updated webpki-roots to 1.0.12, quinn-udp to 0.5.16, serde_json to
+  1.0.157 and curve25519-dalek 5.x to 5.1.0 for the open RustSec
+  advisories.
+- Ignored RUSTSEC-2026-0620 for curve25519-dalek 4.1.3 (via
+  crypto_box) in `.cargo/audit.toml`. It affects only the AVX-512
+  backend, which 4.1.3 enables only on nightly, and Fort builds on stable.
+- The container image now installs `/etc/fort/fortd.toml` as mode 0640
+  instead of world-readable 0664.
+
 ## [v1.11.0] - 2026-12-15
 
 ### Added

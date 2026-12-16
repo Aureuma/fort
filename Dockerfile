@@ -10,7 +10,7 @@ RUN mkdir -p /etc/fort
 COPY --from=build /src/target/release/fortd /usr/local/bin/fortd
 COPY --from=build /src/target/release/fort /usr/local/bin/fort
 COPY --from=build /src/target/release/fort-agent /usr/local/bin/fort-agent
-COPY config/fortd.container.toml /etc/fort/fortd.toml
+COPY --chmod=0640 config/fortd.container.toml /etc/fort/fortd.toml
 
 VOLUME ["/var/lib/fort"]
 EXPOSE 8088
