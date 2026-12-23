@@ -1,8 +1,8 @@
 [package]
 name = "fort"
-version = "1.12.0"
+version = "1.12.1"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.100"
 license = "AGPL-3.0-only"
 repository = "https://github.com/Aureuma/fort"
 

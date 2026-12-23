@@ -13,6 +13,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the Rust toolchain, the minimum supported Rust version and the container build image to 1.100.1.
+
 ## [v1.12.0] - 2026-12-16
 
 ### Removed
