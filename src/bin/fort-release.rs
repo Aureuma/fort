@@ -14,6 +14,13 @@ use clap::{Args, Parser, Subcommand};
 use sha2::{Digest, Sha256};
 
 const RELEASE_BINS: [&str; 3] = ["fort", "fortd", "fort-agent"];
+const TARGET_TRIPLES: [(&str, &str, &str); 4] = [
+    ("aarch64-apple-darwin", "darwin", "arm64"),
+    ("x86_64-apple-darwin", "darwin", "amd64"),
+    ("aarch64-unknown-linux-gnu", "linux", "arm64"),
+    ("x86_64-unknown-linux-gnu", "linux", "amd64"),
+];
+
 const MATRIX_TARGETS: [(&str, &str); 4] = [
     ("linux", "amd64"),
     ("linux", "arm64"),
@@ -82,6 +89,11 @@ struct AssetsArgs {
         help = "Version to package (defaults to the canonical Cargo.toml version)"
     )]
     version: Option<String>,
+    #[arg(
+        long,
+        help = "Target triple to build for (see supported targets in the error for an unknown triple)"
+    )]
+    target: Option<String>,
 }
 
 #[derive(Args)]
@@ -290,16 +302,46 @@ fn host_target() -> Result<(String, String)> {
     Ok((os.to_string(), arch.to_string()))
 }
 
-fn release_bin_dir() -> Result<PathBuf> {
-    let mut candidates = Vec::new();
+fn host_triple() -> Result<&'static str> {
+    let (os, arch) = host_target()?;
+    for (triple, supported_os, supported_arch) in TARGET_TRIPLES {
+        if supported_os == os && supported_arch == arch {
+            return Ok(triple);
+        }
+    }
+    bail!("unsupported release host: {os}-{arch}")
+}
+
+fn target_os_arch(triple: &str) -> Result<(String, String)> {
+    for (supported, os, arch) in TARGET_TRIPLES {
+        if supported == triple {
+            return Ok((os.to_string(), arch.to_string()));
+        }
+    }
+    bail!(
+        "unsupported target {triple}: supported targets are {}",
+        TARGET_TRIPLES
+            .iter()
+            .map(|(supported, _, _)| *supported)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn target_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
     if let Ok(dir) = std::env::var("CARGO_TARGET_DIR") {
-        candidates.push(PathBuf::from(dir).join("release"));
+        roots.push(PathBuf::from(dir));
     }
     // `.cargo/config.toml` points the target dir at `.artifacts/cargo-target`;
     // check there before the default `target` dir so stale binaries never win.
-    candidates.push(PathBuf::from(".artifacts/cargo-target/release"));
-    candidates.push(PathBuf::from("target/release"));
-    for candidate in &candidates {
+    roots.push(PathBuf::from(".artifacts/cargo-target"));
+    roots.push(PathBuf::from("target"));
+    roots
+}
+
+fn find_release_bin_dir(candidates: &[PathBuf]) -> Result<PathBuf> {
+    for candidate in candidates {
         if RELEASE_BINS.iter().all(|bin| candidate.join(bin).is_file()) {
             return Ok(candidate.clone());
         }
@@ -311,7 +353,59 @@ fn release_bin_dir() -> Result<PathBuf> {
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join(", ")
-    );
+    )
+}
+
+fn target_release_bin_dir_in_roots(roots: &[PathBuf], triple: &str) -> Result<PathBuf> {
+    let candidates: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| root.join(triple).join("release"))
+        .collect();
+    find_release_bin_dir(&candidates)
+}
+
+fn target_bin_dir(triple: &str) -> Result<PathBuf> {
+    target_release_bin_dir_in_roots(&target_roots(), triple)
+}
+
+#[derive(serde::Deserialize)]
+struct ToolchainFile {
+    toolchain: Toolchain,
+}
+
+#[derive(serde::Deserialize)]
+struct Toolchain {
+    channel: String,
+}
+
+fn pinned_channel(path: &Path) -> Result<String> {
+    let raw = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let parsed: ToolchainFile =
+        toml::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+    Ok(parsed.toolchain.channel)
+}
+
+fn check_compiler_version(rustc_output: &str, pinned: &str) -> Result<()> {
+    let reported = rustc_output
+        .split_whitespace()
+        .nth(1)
+        .context("cannot parse rustc version")?;
+    if reported != pinned {
+        bail!(
+            "rustc reports {reported} but rust-toolchain.toml pins {pinned}: refusing to build release assets with a different compiler"
+        );
+    }
+    Ok(())
+}
+
+fn check_pinned_compiler() -> Result<()> {
+    let pinned = pinned_channel(Path::new("rust-toolchain.toml"))?;
+    let rustc = std::env::var("RUSTC")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "rustc".to_string());
+    let rustc_output = capture_step(&rustc, &["--version"], None)?;
+    check_compiler_version(&rustc_output, &pinned)
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -340,8 +434,13 @@ fn archive_command(archive: &Path, bin_dir: &Path) -> Result<ProcCommand> {
 }
 
 fn cmd_assets(args: &AssetsArgs) -> Result<()> {
+    check_pinned_compiler()?;
+    let triple = match args.target.as_deref() {
+        Some(triple) => triple,
+        None => host_triple()?,
+    };
+    let (os, arch) = target_os_arch(triple)?;
     let version = resolve_bare_version(args.version.clone());
-    let (os, arch) = host_target()?;
     fs::create_dir_all(&args.out_dir)
         .with_context(|| format!("create {}", args.out_dir.display()))?;
     run_step(
@@ -356,10 +455,12 @@ fn cmd_assets(args: &AssetsArgs) -> Result<()> {
             "fortd",
             "--bin",
             "fort-agent",
+            "--target",
+            triple,
         ],
         None,
     )?;
-    let bin_dir = release_bin_dir()?;
+    let bin_dir = target_bin_dir(triple)?;
     for bin in RELEASE_BINS {
         let path = bin_dir.join(bin);
         if !path.is_file() {
@@ -852,6 +953,74 @@ mod tests {
                 .any(|(key, value)| key == "COPYFILE_DISABLE" && value.as_deref() == Some("1")),
             "COPYFILE_DISABLE=1 missing: {envs:?}"
         );
+    }
+
+    #[test]
+    fn target_triples_map_to_os_and_arch_and_reject_unknown() {
+        let expected = [
+            ("aarch64-apple-darwin", "darwin", "arm64"),
+            ("x86_64-apple-darwin", "darwin", "amd64"),
+            ("aarch64-unknown-linux-gnu", "linux", "arm64"),
+            ("x86_64-unknown-linux-gnu", "linux", "amd64"),
+        ];
+        for (triple, os, arch) in expected {
+            assert_eq!(
+                target_os_arch(triple).unwrap(),
+                (os.to_string(), arch.to_string())
+            );
+        }
+        let error = target_os_arch("x86_64-pc-windows-msvc")
+            .unwrap_err()
+            .to_string();
+        for (triple, _, _) in TARGET_TRIPLES {
+            assert!(error.contains(triple), "{error} missing {triple}");
+        }
+    }
+
+    #[test]
+    fn target_bin_dir_prefers_triple_folder_and_never_uses_plain_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().to_path_buf()];
+        let plain = dir.path().join("release");
+        let triple_dir = dir.path().join("x86_64-unknown-linux-gnu").join("release");
+        for candidate in [&plain, &triple_dir] {
+            fs::create_dir_all(candidate).unwrap();
+            for bin in RELEASE_BINS {
+                fs::write(candidate.join(bin), b"").unwrap();
+            }
+        }
+        assert_eq!(
+            target_release_bin_dir_in_roots(&roots, "x86_64-unknown-linux-gnu").unwrap(),
+            triple_dir
+        );
+        fs::remove_dir_all(dir.path().join("x86_64-unknown-linux-gnu")).unwrap();
+        assert!(target_release_bin_dir_in_roots(&roots, "x86_64-unknown-linux-gnu").is_err());
+    }
+
+    #[test]
+    fn compiler_check_accepts_the_pin_and_refuses_another_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let toolchain = dir.path().join("rust-toolchain.toml");
+        fs::write(
+            &toolchain,
+            "[toolchain]\nchannel = \"1.100.1\"\ncomponents = [\"clippy\", \"rustfmt\"]\n",
+        )
+        .unwrap();
+        let pinned = pinned_channel(&toolchain).unwrap();
+        assert_eq!(pinned, "1.100.1");
+        check_compiler_version("rustc 1.100.1 (deadbeef 2026-01-01)", &pinned).unwrap();
+        let error = check_compiler_version("rustc 1.100.0 (deadbeef 2026-01-01)", &pinned)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("1.100.0"), "{error}");
+        assert!(error.contains("1.100.1"), "{error}");
+    }
+
+    #[test]
+    fn host_triple_comes_from_the_table_and_maps_back_to_host_target() {
+        let triple = host_triple().unwrap();
+        assert!(TARGET_TRIPLES.iter().any(|(known, _, _)| *known == triple));
+        assert_eq!(target_os_arch(triple).unwrap(), host_target().unwrap());
     }
 
     #[test]
