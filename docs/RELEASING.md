@@ -279,21 +279,32 @@ gh release view vX.Y.0 --repo Aureuma/fort --json assets --jq '.assets[].name'
    - `linux_amd64`, `linux_arm64`, and `darwin_arm64`, each with
      `cargo run --quiet --locked --bin fort-release -- self assets --out-dir <out>`
      in a clean checkout of the tagged source.
-   - `darwin_amd64` with the x86_64 toolchain first on PATH:
+   - `darwin_amd64` on a Mac, with the normal pinned toolchain (install
+     the target once with `rustup target add x86_64-apple-darwin`):
 
      ```
-     arch -x86_64 /bin/bash -lc 'export PATH="$HOME/.rustup/toolchains/<pinned>-x86_64-apple-darwin/bin:$PATH"; cd <src> && cargo run --quiet --locked --bin fort-release -- self assets --out-dir <out>'
+     cargo run --quiet --locked --bin fort-release -- self assets --target x86_64-apple-darwin --out-dir <out>
      ```
 
-   A plain `arch -x86_64 cargo` uses the arm64 rustup proxy and silently
-   builds arm64, so check the extracted binary with `file` and make sure
-   it says `x86_64` before uploading it.
-2. Gather all four archives in one directory. Write one combined
-   `checksums.txt` in that directory with one `<sha256>  <archive>` line
-   per archive (for example `sha256sum fort_X.Y.0_*.tar.gz > checksums.txt`),
-   replacing the one-line files that `self assets` wrote per host. Run
-   `cargo run --quiet --locked --bin fort-release -- self verify --version vX.Y.0 --out-dir <dir>`
-   once over the combined set.
+   `--target` passes the triple to `cargo build` and takes the binaries
+   only from that triple's own folder. The build needs a Mac because
+   linking needs Apple's tools and `self assets` runs the built `fort`
+   to check its version; on Apple silicon that run needs Rosetta.
+   Check the extracted binary with
+   `file` and make sure it says `x86_64` before uploading it.
+   `self assets` refuses to build when the `rustc --version` differs from
+   the `channel` pinned in `rust-toolchain.toml`.
+2. On each build host, run
+   `cargo run --quiet --locked --bin fort-release -- self verify --version vX.Y.0 --out-dir <out>`
+   over what `self assets` wrote there (one output folder per archive,
+   because each run writes its own one-line `checksums.txt`); `self verify`
+   runs the packed `fort`, so it can only check the archive built on that
+   host. Then gather all four archives in one directory. Write one
+   combined `checksums.txt` in that directory with one
+   `<sha256>  <archive>` line per archive (for example
+   `sha256sum fort_X.Y.0_*.tar.gz > checksums.txt`), replacing the
+   one-line files that `self assets` wrote per host, and check it with
+   `sha256sum -c checksums.txt`.
 3. Upload all five files once:
    `gh release upload vX.Y.0 <dir>/fort_X.Y.0_*.tar.gz <dir>/checksums.txt --repo Aureuma/fort --clobber`.
 4. Run the Homebrew smoke against the published checksums:
@@ -325,12 +336,18 @@ Expected assets (one archive per target plus checksums):
 
 Notes:
 
-- Multi-arch archives must be built on matching hosts (or cross-compiled
-  with the matching `--target`); `fort-release self assets` packages the
-  current host only.
+- Multi-arch archives must be built on matching hosts, or with
+  `fort-release self assets --target <triple>` for a supported triple
+  (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
+  `aarch64-unknown-linux-gnu`, `x86_64-unknown-linux-gnu`). Without
+  `--target`, it builds for the current host's own triple. `--target` works only
+  for a target the host can link and run, so it does not replace a
+  Linux host for the Linux archives on a Mac, or the other way round.
 - Validate the tag first: `fort-release self validate-version --tag vX.Y.0`.
 - `fort-release self verify` checks checksums, archive contents, and the
-  reported binary version before upload.
+  reported binary version on the host that built the archive, before
+  upload; check the combined `checksums.txt` with
+  `sha256sum -c checksums.txt`.
 - If assets are missing after the release entry exists, the release notes
   shipped but the binaries did not: re-run the local build and upload.
 - Use `cargo run --quiet --locked --bin fort-release -- homebrew
