@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -46,5 +47,11 @@ fn run() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(fort::server::run(config, store))
+    let result = runtime.block_on(fort::server::run(config, store));
+    // Dropping the runtime waits without limit for running
+    // spawn_blocking jobs (e.g. a GitHub login verification hung on an
+    // unresponsive upstream); bound the wait so shutdown stays within
+    // the drain budget plus this second.
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    result
 }

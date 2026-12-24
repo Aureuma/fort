@@ -2643,6 +2643,287 @@ fn set_0600(path: &PathBuf) {
     }
 }
 
+#[cfg(unix)]
+struct SigtermServer {
+    _temp: TempDir,
+    child: Option<std::process::Child>,
+    addr: String,
+    admin_token: String,
+}
+
+#[cfg(unix)]
+impl SigtermServer {
+    fn spawn() -> Self {
+        let temp = TempDir::new().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let safe_root = temp.path().join("safe");
+        let safe_repo = safe_root.join("safe");
+        fs::create_dir_all(&state_dir).expect("mkdir state");
+        fs::create_dir_all(&safe_repo).expect("mkdir safe");
+
+        let state_path = state_dir.join("state.json");
+        let keyring_path = state_dir.join("vault-keyring.json");
+        let signing_key_path = state_dir.join("jwt-signing.key");
+        let config_path = state_dir.join("fortd.toml");
+        let admin_token_path = state_dir.join("admin.token");
+
+        let admin_token = seed_state(&state_path, &keyring_path, &signing_key_path);
+        fs::write(&admin_token_path, admin_token.as_bytes()).expect("write admin token");
+        set_0600(&admin_token_path);
+
+        let addr = free_addr();
+        let fortd = std::env::var("CARGO_BIN_EXE_fortd").expect("fortd path");
+        let fort = std::env::var("CARGO_BIN_EXE_fort").expect("fort path");
+        let host = format!("http://{addr}");
+        fs::write(
+            &config_path,
+            format!(
+                "addr = \"{addr}\"\nstate_path = \"{}\"\njwt_signing_key_file = \"{}\"\nsafe_root = \"{}\"\nvault_keyring_file = \"{}\"\ntoken_ttl = \"15m\"\nrefresh_session_ttl = \"30d\"\nrun_ttl = \"60s\"\nsecret_ttl = \"120s\"\n",
+                state_path.display(),
+                signing_key_path.display(),
+                safe_root.display(),
+                keyring_path.display(),
+            ),
+        )
+        .expect("write fortd config");
+
+        let child = Command::new(&fortd)
+            .args(["--config-file", config_path.to_str().expect("config path")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn fortd");
+        let mut server = Self {
+            _temp: temp,
+            child: Some(child),
+            addr,
+            admin_token,
+        };
+        wait_for(Duration::from_secs(10), || {
+            Command::new(&fort)
+                .args([
+                    "--host",
+                    &host,
+                    "--token-file",
+                    admin_token_path.to_str().expect("admin token path"),
+                    "doctor",
+                ])
+                .status()
+                .ok()
+                .is_some_and(|status| status.success())
+        });
+        server.assert_running();
+        server
+    }
+
+    fn assert_running(&mut self) {
+        let running = self
+            .child
+            .as_mut()
+            .expect("fortd child present")
+            .try_wait()
+            .expect("poll fortd")
+            .is_none();
+        assert!(running, "fortd exited before SIGTERM");
+    }
+
+    fn sigterm(&self) {
+        let child = self.child.as_ref().expect("fortd child present");
+        let rc = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(rc, 0, "send SIGTERM to fortd");
+    }
+
+    fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let exited = self
+                .child
+                .as_mut()
+                .expect("fortd child present")
+                .try_wait()
+                .expect("poll fortd");
+            if let Some(status) = exited {
+                self.child.take();
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fortd did not exit within {timeout:?} of SIGTERM"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SigtermServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_http_response(stream: &mut std::net::TcpStream) -> (String, String) {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut header_end: Option<usize> = None;
+    let mut content_length = 0usize;
+    loop {
+        if let Some(end) = header_end
+            && buf.len() >= end + content_length
+        {
+            break;
+        }
+        let mut chunk = [0u8; 4096];
+        let n = stream.read(&mut chunk).expect("read response");
+        assert!(n > 0, "connection closed before response completed");
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = find_header_end(&buf)
+        {
+            header_end = Some(pos + 4);
+            let head = String::from_utf8_lossy(&buf[..pos]).into_owned();
+            for line in head.lines().skip(1) {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().expect("content-length");
+                }
+            }
+        }
+    }
+    let end = header_end.expect("response headers");
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let status = head.lines().next().unwrap_or_default().to_owned();
+    let body = String::from_utf8_lossy(&buf[end..end + content_length]).into_owned();
+    (status, body)
+}
+
+/// Connects and completes one request, so the connection is established
+/// and accepted by the server before a test signals it.
+#[cfg(unix)]
+fn established_stream(server: &SigtermServer) -> std::net::TcpStream {
+    let mut stream = std::net::TcpStream::connect(&server.addr).expect("connect fortd");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .expect("write timeout");
+    stream
+        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .expect("write health request");
+    let (status, body) = read_http_response(&mut stream);
+    assert!(status.contains(" 200 "), "health status: {status}");
+    assert_eq!(body, "{\"ok\":true}");
+    stream
+}
+
+/// Sends the headers and half the body of a token request; returns the
+/// full body so the caller can send the rest later.
+///
+/// The `Expect: 100-continue` exchange synchronizes with the server:
+/// the interim `100` response is only sent once the handler has taken
+/// the request and started reading its body, so by the time this
+/// returns the request is provably in flight on the connection (not
+/// merely accepted, and not merely buffered in the kernel).
+#[cfg(unix)]
+fn send_half_token_post(stream: &mut std::net::TcpStream, token: &str) -> Vec<u8> {
+    let full_body = br#"{"agent_id":"admin"}"#.to_vec();
+    let headers = format!(
+        "POST /v1/auth/token HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        full_body.len()
+    );
+    stream.write_all(headers.as_bytes()).expect("write headers");
+    let (status, _) = read_http_response(stream);
+    assert!(
+        status.contains(" 100 "),
+        "expected interim 100 Continue, got {status}"
+    );
+    stream
+        .write_all(&full_body[..full_body.len() / 2])
+        .expect("write half body");
+    full_body
+}
+
+#[cfg(unix)]
+#[test]
+fn fortd_exits_zero_on_sigterm() {
+    let mut server = SigtermServer::spawn();
+    server.sigterm();
+    let status = server.wait_exit(Duration::from_secs(10));
+    assert!(
+        status.success(),
+        "fortd must exit 0 on SIGTERM, got {status}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fortd_completes_inflight_request_after_sigterm() {
+    let mut server = SigtermServer::spawn();
+    let mut stream = established_stream(&server);
+    let full_body = send_half_token_post(&mut stream, &server.admin_token);
+    server.sigterm();
+    thread::sleep(Duration::from_millis(500));
+    stream
+        .write_all(&full_body[full_body.len() / 2..])
+        .expect("send rest of body");
+    let (status, body) = read_http_response(&mut stream);
+    assert!(status.contains(" 200 "), "inflight status: {status}");
+    assert!(
+        body.contains("\"token_type\""),
+        "inflight response body must be the complete token response"
+    );
+    let status = server.wait_exit(Duration::from_secs(10));
+    assert!(
+        status.success(),
+        "fortd must exit 0 after completing the request, got {status}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fortd_stalled_request_does_not_block_shutdown_past_drain_limit() {
+    let mut server = SigtermServer::spawn();
+    let mut stream = established_stream(&server);
+    let _full_body = send_half_token_post(&mut stream, &server.admin_token);
+    let started = Instant::now();
+    server.sigterm();
+    let status = server.wait_exit(Duration::from_secs(12));
+    let elapsed = started.elapsed();
+    assert!(
+        status.success(),
+        "fortd must exit 0 once the drain limit passes, got {status}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(12),
+        "stalled drain must end at the limit, took {elapsed:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn fortd_second_sigterm_ends_stalled_drain() {
+    let mut server = SigtermServer::spawn();
+    let mut stream = established_stream(&server);
+    let _full_body = send_half_token_post(&mut stream, &server.admin_token);
+    server.sigterm();
+    thread::sleep(Duration::from_millis(500));
+    let started = Instant::now();
+    server.sigterm();
+    let status = server.wait_exit(Duration::from_secs(5));
+    let elapsed = started.elapsed();
+    assert!(
+        status.success(),
+        "fortd must exit 0 on the second SIGTERM, got {status}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "second SIGTERM must end the drain promptly, took {elapsed:?}"
+    );
+}
+
 #[test]
 fn fort_github_pat_login_roundtrip_through_mock_github() {
     let temp = TempDir::new().expect("tempdir");
