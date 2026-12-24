@@ -123,13 +123,20 @@ pub async fn run(config: Config, store: Arc<Store>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("bind {}", addr))?;
-    axum::serve(
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+    let shutdown = async move {
+        shutdown_signal().await;
+        let _ = drain_tx.send(());
+    };
+    let serve = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .context("serve fortd")?;
+    .with_graceful_shutdown(shutdown);
+    tokio::select! {
+        result = serve => result.context("serve fortd")?,
+        _ = shutdown_drain(drain_rx) => {},
+    }
     Ok(())
 }
 
@@ -207,8 +214,64 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// How long graceful shutdown waits for requests in flight to finish
+/// once a shutdown signal arrives. Kept below Docker's default 10 s
+/// stop grace period, so `docker stop` exits through the drain rather
+/// than being killed.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Resolves when the drain deadline passes or a second shutdown signal
+/// arrives. `run` then returns, and connection tasks still running are
+/// cancelled when the caller shuts down the runtime, each at its next
+/// await point. A state write in progress is synchronous (write tmp
+/// file, then rename), so its worker finishes it before stopping,
+/// within the runtime's own shutdown timeout.
+async fn shutdown_drain(drained: tokio::sync::oneshot::Receiver<()>) {
+    // If the sender was dropped without a signal, stay pending so a
+    // serve error still surfaces through the other select branch.
+    if drained.await.is_err() {
+        std::future::pending::<()>().await;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT) => {
+            println!(
+                "fortd requests still in flight after {:?}; shutting down",
+                SHUTDOWN_DRAIN_TIMEOUT
+            );
+        }
+        _ = shutdown_signal() => {
+            println!("fortd received a second shutdown signal; shutting down");
+        }
+    }
+}
+
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    // A branch whose handler cannot be installed must never resolve:
+    // resolving it would shut the server down at once. Park it forever
+    // and let the other signal (if any) drive the shutdown.
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let terminate = async {
+            match signal(SignalKind::terminate()) {
+                Ok(mut signal) => {
+                    signal.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
+        }
+    }
+    #[cfg(not(unix))]
+    ctrl_c.await;
 }
 
 fn normalize_socket_addr(raw: &str) -> Result<SocketAddr> {
