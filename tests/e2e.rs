@@ -2344,10 +2344,32 @@ fn seed_state(state_path: &PathBuf, keyring_path: &PathBuf, signing_key_path: &P
 }
 
 fn free_addr() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tcp");
-    let addr = listener.local_addr().expect("local addr");
-    drop(listener);
-    addr.to_string()
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    // Hand out ports from a fixed range outside the OS ephemeral ranges
+    // (Linux 32768-60999, macOS 49152-65535) instead of binding :0 and
+    // dropping the listener, which let a parallel test take the port
+    // before fortd could bind it. The start offset derives from the pid
+    // so concurrent test processes rarely overlap; a port that cannot be
+    // bound right now is skipped.
+    const FIRST_PORT: u32 = 10_000;
+    const PORT_COUNT: u32 = 20_000;
+    static NEXT_OFFSET: AtomicU32 = AtomicU32::new(0);
+
+    let start_offset = std::process::id() % PORT_COUNT;
+    for _ in 0..PORT_COUNT {
+        let offset = NEXT_OFFSET.fetch_add(1, Ordering::Relaxed);
+        let port = FIRST_PORT + start_offset.wrapping_add(offset) % PORT_COUNT;
+        let addr = format!("127.0.0.1:{port}");
+        let bindable = TcpListener::bind(&addr).is_ok();
+        if bindable {
+            return addr;
+        }
+    }
+    panic!(
+        "no free port in test range {FIRST_PORT}..{}",
+        FIRST_PORT + PORT_COUNT
+    );
 }
 
 fn wait_for(timeout: Duration, check: impl Fn() -> bool) {
