@@ -13,6 +13,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Added `fort-release self assets --target <triple>` for the supported
+  triples `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+  `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`. With a
+  target, the archive is built for and named after that triple; without
+  one, it is built for the current host's own triple.
+
+### Changed
+
+- Updated the Rust toolchain, the minimum supported Rust version and the container build image to 1.100.1.
+- `fort-release self assets` now refuses to build when the reported
+  `rustc` version differs from the version pinned in
+  `rust-toolchain.toml`.
+
 ## [v1.12.0] - 2026-12-16
 
 ### Removed
