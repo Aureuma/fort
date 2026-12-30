@@ -28,6 +28,13 @@ All notable changes to this project will be documented in this file.
   `rustc` version differs from the version pinned in
   `rust-toolchain.toml`.
 
+### Fixed
+
+- Fixed `fortd` not handling SIGTERM: it now stops accepting connections
+  and finishes requests in flight, for up to 8 seconds, before exiting.
+- Fixed a flaky end-to-end test race where a server could lose its port
+  to a parallel test before binding it.
+
 ## [v1.12.0] - 2026-12-16
 
 ### Removed
